@@ -1,0 +1,482 @@
+namespace pdf
+
+priv fn append_str_bytes(mut dst: Vec<u8>, s: str) {
+    let i: u64 = 0
+    while (i < s.len()) {
+        dst.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn push_xref_entry(mut out: Vec<u8>, offset: u64) {
+    let s = std.text.show(offset)
+    let pad = if (s.len() < 10u64) { 10u64 - s.len() } else { 0u64 }
+    let i: u64 = 0
+    while (i < pad) { out.push(48u8); i += 1u64 }
+    append_str_bytes(mut out, s)
+    append_str_bytes(mut out, " 00000 n \n")
+}
+
+/// Word-wrap a paragraph line to roughly `max_chars` characters per line.
+priv fn wrap_line(line: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if (line.trim().is_empty()) {
+        out.push("")
+        return out
+    }
+    if (line.len() <= max_chars) {
+        out.push(line.clone())
+        return out
+    }
+    let words = line.split(" ")
+    let cur = std.bytes.Bytes.new()
+    for w in words {
+        if (cur.len() == 0u64) {
+            cur.push_str(w)
+        } else if (cur.len() + 1u64 + w.len() <= max_chars) {
+            cur.push_byte(32u8)
+            cur.push_str(w)
+        } else {
+            out.push(cur.to_str() catch { std.Malformed => line.clone() })
+            cur.clear()
+            cur.push_str(w)
+        }
+    }
+    if (cur.len() > 0u64) {
+        out.push(cur.to_str() catch { std.Malformed => line.clone() })
+    }
+    out
+}
+
+priv fn build_text_stream(lines: Vec<str>, sizes: Vec<i64>, bolds: Vec<bool>, w: i64, h: i64, margin: i64, base_size: i64, page_idx: u64, page_total: u64, header: str, footer_nums: bool, watermark: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if (!watermark.trim().is_empty()) {
+        let cx = w / 2i64 - 110i64
+        let cy = h / 2i64 - 20i64
+        out.push_str("q\n0.88 0.88 0.90 rg\nBT\n/F2 42 Tf\n0.866 0.5 -0.5 0.866 $cx $cy Tm\n(")
+        out.push_str(pdf_escape(watermark))
+        out.push_str(") Tj\nET\nQ\n")
+    }
+    if (!header.trim().is_empty()) {
+        let hy = h - (margin / 2i64)
+        out.push_str("q\n0.45 0.48 0.55 rg\nBT\n/F1 9 Tf\n1 0 0 1 $margin $hy Tm\n(")
+        out.push_str(pdf_escape(header))
+        out.push_str(") Tj\nET\nQ\n")
+    }
+    let y = h - margin
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let ln = lines.get_cloned(i) ?? ""
+        let sz = sizes.get_cloned(i) ?? base_size
+        let is_b = bolds.get_cloned(i) ?? false
+        let lead = sz + 5i64
+        if (!ln.is_empty()) {
+            let font_id = if (is_b) { "/F2" } else { "/F1" }
+            if (is_b && sz >= 16i64) {
+                out.push_str("q\n0.86 0.12 0.23 rg\nBT\n$font_id $sz Tf\n1 0 0 1 $margin $y Tm\n(")
+            } else {
+                out.push_str("q\n0.08 0.10 0.14 rg\nBT\n$font_id $sz Tf\n1 0 0 1 $margin $y Tm\n(")
+            }
+            out.push_str(pdf_escape(ln))
+            out.push_str(") Tj\nET\nQ\n")
+        }
+        y -= lead
+        i += 1u64
+    }
+    if (footer_nums) {
+        let fy = margin / 2i64
+        let fx = w - margin - 64i64
+        out.push_str("q\n0.45 0.48 0.55 rg\nBT\n/F1 9 Tf\n1 0 0 1 $fx $fy Tm\n(Page $page_idx of $page_total) Tj\nET\nQ\n")
+    }
+    out.to_str() catch { std.Malformed => "% invalid-utf8-stream\n" }
+}
+
+/// Create a new multi-page `Document` from plain text or basic Markdown (`#`, `##`, `###`, `- `).
+pub fn create_document_from_text(text: str, options: CreateOptions, is_markdown: bool) -> Document {
+    let (pw, ph) = page_dimensions(options.page_size)
+    let font_sz = if (options.font_size < 6i64) { 6i64 } else if (options.font_size > 48i64) { 48i64 } else { options.font_size }
+    let margin = if (options.margin < 18i64) { 18i64 } else { options.margin }
+    let usable_w = pw - (margin * 2i64)
+    let max_chars = ((usable_w * 2i64) / font_sz).to_u64()
+    if (max_chars < 20u64) { max_chars = 20u64 }
+    let usable_h = ph - (margin * 2i64)
+
+    let all_lines: Vec<str> = []
+    let all_sizes: Vec<i64> = []
+    let all_bolds: Vec<bool> = []
+    let raw_lines = text.split("\n")
+    for raw in raw_lines {
+        let ln = raw.trim_end()
+        let sz = font_sz
+        let bold = false
+        let body = ln.clone()
+        if (is_markdown) {
+            if (body.starts_with("### ")) { sz = font_sz + 2i64; bold = true; body = body[4..body.len()].clone() }
+            else if (body.starts_with("## ")) { sz = font_sz + 5i64; bold = true; body = body[3..body.len()].clone() }
+            else if (body.starts_with("# ")) { sz = font_sz + 9i64; bold = true; body = body[2..body.len()].clone() }
+            else if (body.starts_with("- ") || body.starts_with("* ")) { body = "* ${body[2..body.len()].clone()}" }
+        }
+        let wrap_cols = if (sz > font_sz) { ((usable_w * 2i64) / (sz + 1i64)).to_u64() } else { max_chars }
+        if (wrap_cols < 16u64) { wrap_cols = 16u64 }
+        let wrapped = wrap_line(body, wrap_cols)
+        for wl in wrapped {
+            all_lines.push(wl.clone())
+            all_sizes.push(sz)
+            all_bolds.push(bold)
+        }
+    }
+
+    // Paginate lines by vertical height budget.
+    let pages_lines: Vec<Vec<str>> = []
+    let pages_sizes: Vec<Vec<i64>> = []
+    let pages_bolds: Vec<Vec<bool>> = []
+    let cur_l: Vec<str> = []
+    let cur_s: Vec<i64> = []
+    let cur_b: Vec<bool> = []
+    let used_h: i64 = 0
+    let li: u64 = 0
+    while (li < all_lines.len()) {
+        let sz = all_sizes.get_cloned(li) ?? font_sz
+        let lead = sz + 5i64
+        if (used_h + lead > usable_h && !cur_l.is_empty()) {
+            pages_lines.push(cur_l)
+            pages_sizes.push(cur_s)
+            pages_bolds.push(cur_b)
+            cur_l = []
+            cur_s = []
+            cur_b = []
+            used_h = 0i64
+        }
+        cur_l.push(all_lines.get_cloned(li) ?? "")
+        cur_s.push(sz)
+        cur_b.push(all_bolds.get_cloned(li) ?? false)
+        used_h += lead
+        li += 1u64
+    }
+    if (!cur_l.is_empty() || pages_lines.is_empty()) {
+        pages_lines.push(cur_l)
+        pages_sizes.push(cur_s)
+        pages_bolds.push(cur_b)
+    }
+
+    let total_p = pages_lines.len()
+    let pages: Vec<Page> = []
+    let pi: u64 = 0
+    while (pi < total_p) {
+        let pl = pages_lines.get_cloned(pi) ?? []
+        let ps = pages_sizes.get_cloned(pi) ?? []
+        let pb = pages_bolds.get_cloned(pi) ?? []
+        let stream = build_text_stream(pl, ps, pb, pw, ph, margin, font_sz, pi + 1u64, total_p, options.header, options.footer_numbers, options.watermark)
+        let txt = extract_text_from_stream(stream)
+        pages.push(Page {
+            index: pi + 1u64,
+            width: pw,
+            height: ph,
+            rotate: 0i64,
+            content: stream,
+            text: txt,
+        })
+        pi += 1u64
+    }
+
+    Document {
+        version: "1.4",
+        metadata: Metadata {
+            title: options.title.clone(),
+            author: options.author.clone(),
+            subject: options.subject.clone(),
+            creator: "BloodPDF 0.1.0",
+            producer: "BloodPDF 0.1.0 (pure Blood 0.0.25)",
+        },
+        pages: pages,
+    }
+}
+
+/// Serialize a `Document` into spec-compliant PDF 1.4 bytes with exact `xref` offsets and optional `FlateDecode`.
+pub fn write_pdf(doc: Document, compress: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    append_str_bytes(mut out, "%PDF-1.4\n%")
+    out.push(0xe2u8)
+    out.push(0xe3u8)
+    out.push(0xcfu8)
+    out.push(0xd3u8)
+    out.push(10u8)
+    // Reserve object numbers:
+    // 1: Catalog, 2: Pages, 3: Font F1 (Helvetica), 4: Font F2 (Helvetica-Bold), 5: Font F3 (Courier), 6: Info
+    let offsets: Vec<u64> = [0u64]
+    let next_obj: u64 = 7u64
+
+    // Assign content, annotation, and page object IDs up front.
+    let page_ids: Vec<u64> = []
+    let content_ids: Vec<u64> = []
+    let page_annots: Vec<Vec<u64>> = []
+    let annot_flat: Vec<(u64, Annotation)> = []
+
+    let pi: u64 = 0
+    while (pi < doc.pages.len()) {
+        let p_num = pi + 1u64
+        content_ids.push(next_obj)
+        next_obj += 1u64
+
+        let alist: Vec<u64> = []
+        for an in doc.annotations {
+            if (an.page == p_num) {
+                alist.push(next_obj)
+                annot_flat.push((next_obj, an.clone()))
+                next_obj += 1u64
+            }
+        }
+        page_annots.push(alist)
+        page_ids.push(next_obj)
+        next_obj += 1u64
+        pi += 1u64
+    }
+
+    let obj_count = next_obj
+
+    // Build table of placeholder offsets up to obj_count - 1
+    let zi: u64 = 1
+    while (zi < obj_count) { offsets.push(0u64); zi += 1u64 }
+
+    // 1: Catalog
+    offsets[1] = out.len()
+    append_str_bytes(mut out, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // 2: Pages root
+    offsets[2] = out.len()
+    append_str_bytes(mut out, "2 0 obj\n<< /Type /Pages /Kids [")
+    for pid in page_ids {
+        append_str_bytes(mut out, " $pid 0 R")
+    }
+    append_str_bytes(mut out, " ] /Count ${page_ids.len()} >>\nendobj\n")
+
+    // 3..5: Standard Type1 Fonts (zero external font files needed)
+    offsets[3] = out.len()
+    append_str_bytes(mut out, "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+    offsets[4] = out.len()
+    append_str_bytes(mut out, "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+    offsets[5] = out.len()
+    append_str_bytes(mut out, "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    // 6: Info metadata
+    let m = doc.metadata
+    offsets[6] = out.len()
+    append_str_bytes(mut out, "6 0 obj\n<<")
+    if (!m.title.is_empty()) { append_str_bytes(mut out, " /Title (${pdf_escape(m.title)})") }
+    if (!m.author.is_empty()) { append_str_bytes(mut out, " /Author (${pdf_escape(m.author)})") }
+    if (!m.subject.is_empty()) { append_str_bytes(mut out, " /Subject (${pdf_escape(m.subject)})") }
+    if (!m.keywords.is_empty()) { append_str_bytes(mut out, " /Keywords (${pdf_escape(m.keywords)})") }
+    if (!m.creator.is_empty()) { append_str_bytes(mut out, " /Creator (${pdf_escape(m.creator)})") }
+    if (!m.producer.is_empty()) { append_str_bytes(mut out, " /Producer (${pdf_escape(m.producer)})") }
+    append_str_bytes(mut out, " >>\nendobj\n")
+
+    // Write each page's content stream, annotations, and Page object.
+    let ai: u64 = 0
+    pi = 0u64
+    while (pi < doc.pages.len()) {
+        let pg = doc.pages.get_cloned(pi) ?? Page {}
+        let cid = content_ids.get_cloned(pi) ?? 0u64
+        let pid = page_ids.get_cloned(pi) ?? 0u64
+        let alist = page_annots.get_cloned(pi) ?? []
+
+        let raw_c = str_to_vec(pg.content)
+        let use_flate = false
+        let payload = raw_c.clone()
+        if (compress && raw_c.len() > 32u64) {
+            let z = std.compress.deflate.deflate_zlib(raw_c.view_of())
+            if (z.len() < raw_c.len()) {
+                payload = z
+                use_flate = true
+            }
+        }
+        offsets[cid] = out.len()
+        if (use_flate) {
+            append_str_bytes(mut out, "$cid 0 obj\n<< /Length ${payload.len()} /Filter /FlateDecode >>\nstream\n")
+        } else {
+            append_str_bytes(mut out, "$cid 0 obj\n<< /Length ${payload.len()} >>\nstream\n")
+        }
+        for b in payload { out.push(b) }
+        append_str_bytes(mut out, "\nendstream\nendobj\n")
+
+        for a_id in alist {
+            let (_, an) = annot_flat.get_cloned(ai) ?? (a_id, Annotation {})
+            ai += 1u64
+            offsets[a_id] = out.len()
+            let x1 = an.x + 24i64
+            let y1 = an.y + 24i64
+            append_str_bytes(mut out, "$a_id 0 obj\n<< /Type /Annot /Subtype /Text /Rect [${an.x} ${an.y} $x1 $y1] /Contents (${pdf_escape(an.contents)})")
+            if (!an.author.is_empty()) { append_str_bytes(mut out, " /T (${pdf_escape(an.author)})") }
+            append_str_bytes(mut out, " >>\nendobj\n")
+        }
+
+        offsets[pid] = out.len()
+        let rot_norm = ((pg.rotate % 360i64) + 360i64) % 360i64
+        append_str_bytes(mut out, "$pid 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pg.width} ${pg.height}] /Rotate $rot_norm /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents $cid 0 R")
+        if (!alist.is_empty()) {
+            append_str_bytes(mut out, " /Annots [")
+            for a_id in alist { append_str_bytes(mut out, " $a_id 0 R") }
+            append_str_bytes(mut out, " ]")
+        }
+        append_str_bytes(mut out, " >>\nendobj\n")
+        pi += 1u64
+    }
+
+    let xref_pos = out.len()
+    append_str_bytes(mut out, "xref\n0 $obj_count\n0000000000 65535 f \n")
+    let oi: u64 = 1
+    while (oi < obj_count) {
+        push_xref_entry(mut out, offsets.get_cloned(oi) ?? 0u64)
+        oi += 1u64
+    }
+    append_str_bytes(mut out, "trailer\n<< /Size $obj_count /Root 1 0 R /Info 6 0 R >>\nstartxref\n$xref_pos\n%%EOF\n")
+    out
+}
+
+/// Merge multiple parsed `Document` values sequentially, re-indexing pages and annotations.
+pub fn merge_documents(docs: Vec<Document>) -> Document {
+    let pages: Vec<Page> = []
+    let annots: Vec<Annotation> = []
+    let meta = Metadata {}
+    let first = true
+    for d in docs {
+        if (first) {
+            meta = d.metadata.clone()
+            first = false
+        }
+        let base_idx = pages.len()
+        for pg in d.pages {
+            let np = pg.clone()
+            np.index = pages.len() + 1u64
+            pages.push(np)
+        }
+        for an in d.annotations {
+            let na = an.clone()
+            na.page = base_idx + an.page
+            annots.push(na)
+        }
+    }
+    Document { version: "1.4", metadata: meta, pages: pages, annotations: annots }
+}
+
+/// Extract selected 1-based pages (supports duplicates & reordering) into a new `Document`.
+pub fn select_pages(doc: Document, page_nums: Vec<u64>) -> Result<Document, str> {
+    let pages: Vec<Page> = []
+    let annots: Vec<Annotation> = []
+    let new_idx: u64 = 1
+    for pnum in page_nums {
+        if (pnum == 0u64 || pnum > doc.pages.len()) {
+            return .Err("page $pnum out of bounds (1..${doc.pages.len()})")
+        }
+        let pg = (doc.pages.get_cloned(pnum - 1u64) ?? Page {}).clone()
+        pg.index = new_idx
+        pages.push(pg)
+        for an in doc.annotations {
+            if (an.page == pnum) {
+                let na = an.clone()
+                na.page = new_idx
+                annots.push(na)
+            }
+        }
+        new_idx += 1u64
+    }
+    .Ok(Document {
+        version: "1.4",
+        metadata: doc.metadata.clone(),
+        pages: pages,
+        annotations: annots,
+    })
+}
+
+/// Delete the given 1-based page numbers from `doc`.
+pub fn delete_pages(doc: Document, to_drop: Vec<u64>) -> Result<Document, str> {
+    let keep: Vec<u64> = []
+    let i: u64 = 1
+    while (i <= doc.pages.len()) {
+        let drop_it = false
+        for d in to_drop { if (d == i) { drop_it = true } }
+        if (!drop_it) { keep.push(i) }
+        i += 1u64
+    }
+    if (keep.is_empty()) {
+        return .Err("cannot delete every page from a PDF")
+    }
+    select_pages(doc, keep)
+}
+
+/// Rotate the selected 1-based pages by `delta_deg` (multiple of 90).
+pub fn rotate_pages(mut doc: Document, page_nums: Vec<u64>, delta_deg: i64) {
+    for pnum in page_nums {
+        if (pnum >= 1u64 && pnum <= doc.pages.len()) {
+            let idx = pnum - 1u64
+            let pg = doc.pages.get_cloned(idx) ?? continue
+            pg.rotate = (((pg.rotate + delta_deg) % 360i64) + 360i64) % 360i64
+            doc.pages[idx] = pg
+        }
+    }
+}
+
+/// Overlay a diagonal translucent text watermark across every page.
+pub fn apply_watermark(mut doc: Document, text: str) {
+    let clean = text.trim()
+    if (clean.is_empty()) { return }
+    let i: u64 = 0
+    while (i < doc.pages.len()) {
+        let pg = doc.pages.get_cloned(i) ?? continue
+        let cx = pg.width / 2i64 - 110i64
+        let cy = pg.height / 2i64 - 20i64
+        let stamp = "\nq\n0.88 0.88 0.90 rg\nBT\n/F2 42 Tf\n0.866 0.5 -0.5 0.866 $cx $cy Tm\n(${pdf_escape(clean)}) Tj\nET\nQ\n"
+        pg.content = "${pg.content}$stamp"
+        doc.pages[i] = pg
+        i += 1u64
+    }
+}
+
+/// Stamp header and/or `Page N of M` footer on every page.
+pub fn apply_header_footer(mut doc: Document, header: str, footer_nums: bool) {
+    let total = doc.pages.len()
+    let i: u64 = 0
+    while (i < total) {
+        let pg = doc.pages.get_cloned(i) ?? continue
+        let add = std.bytes.Bytes.new()
+        if (!header.trim().is_empty()) {
+            let hy = pg.height - 28i64
+            add.push_str("\nq\n0.45 0.48 0.55 rg\nBT\n/F1 9 Tf\n1 0 0 1 48 $hy Tm\n(${pdf_escape(header)}) Tj\nET\nQ\n")
+        }
+        if (footer_nums) {
+            let fx = pg.width - 112i64
+            let pn = i + 1u64
+            add.push_str("\nq\n0.45 0.48 0.55 rg\nBT\n/F1 9 Tf\n1 0 0 1 $fx 24 Tm\n(Page $pn of $total) Tj\nET\nQ\n")
+        }
+        let s = add.to_str() catch { std.Malformed => "% stamp-utf8-error\n" }
+        pg.content = "${pg.content}$s"
+        doc.pages[i] = pg
+        i += 1u64
+    }
+}
+
+/// Remove personal/identifying metadata fields from a document.
+pub fn strip_metadata(mut doc: Document) {
+    doc.metadata = Metadata {
+        title: "",
+        author: "",
+        subject: "",
+        keywords: "",
+        creator: "",
+        producer: "",
+        creation_date: "",
+        mod_date: "",
+    }
+}
+
+/// Append a blank page with the specified preset dimensions.
+pub fn append_blank_page(mut doc: Document, preset: str) {
+    let (pw, ph) = page_dimensions(preset)
+    doc.pages.push(Page {
+        index: doc.pages.len() + 1u64,
+        width: pw,
+        height: ph,
+        rotate: 0i64,
+        content: "",
+        text: "",
+    })
+}

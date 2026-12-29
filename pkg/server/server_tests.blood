@@ -1,0 +1,42 @@
+namespace server
+
+test "http parser decodes query and body" {
+    let raw = "POST /api/inspect?mode=full&name=my%20file HTTP/1.1\r\nHost: 127.0.0.1:8790\r\nContent-Length: 18\r\n\r\n{\"input\":\"a.pdf\"}"
+    let req = parse_http_request(raw) ?? HttpRequest { method: "", target: "", path: "", query: "", body: "" }
+    assert req.method == "POST"
+    assert req.path == "/api/inspect"
+    assert (query_param(req.query, "name") ?? "") == "my file"
+    assert parse_content_length(raw) == 18u64
+}
+
+test "mcp server creates inspects redacts and enforces sandbox via MemFs" {
+    provide { std.sys.MemFs } {
+        let pol = store.SandboxPolicy { read_root: "/work", write_root: "/work", read_only: false }
+        let key = pdf.default_hash_key()
+        let init_r = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", pol, key) ?? ""
+        assert init_r.contains("\"name\":\"bloodpdf\"")
+        let list_r = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", pol, key) ?? ""
+        assert list_r.contains("\"inspect_pdf\"") && list_r.contains("\"redact_text\"") && list_r.contains("\"compress_pdf\"")
+
+        let cr = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"create_pdf\",\"arguments\":{\"output\":\"/work/in.pdf\",\"title\":\"Demo\",\"text\":\"Token: SECRET-42\"}}}", pol, key) ?? ""
+        assert cr.contains("\"isError\":false")
+
+        let ins = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_pdf\",\"arguments\":{\"input\":\"/work/in.pdf\"}}}", pol, key) ?? ""
+        assert ins.contains("Demo")
+
+        let red = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"redact_text\",\"arguments\":{\"input\":\"/work/in.pdf\",\"output\":\"/work/clean.pdf\",\"secret\":\"SECRET-42\"}}}", pol, key) ?? ""
+        assert red.contains("\"replacements\":1") || red.contains("replacements")
+
+        let txt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"extract_text\",\"arguments\":{\"input\":\"/work/clean.pdf\"}}}", pol, key) ?? ""
+        assert !txt.contains("SECRET-42") && txt.contains("[REDACTED]")
+
+        // Sandbox traversal must be denied.
+        let blocked = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_pdf\",\"arguments\":{\"input\":\"/work/../secret.pdf\"}}}", pol, key) ?? ""
+        assert blocked.contains("\"isError\":true")
+
+        // Read-only policy must block writes.
+        let ro_pol = store.SandboxPolicy { read_root: "/work", write_root: "/work", read_only: true }
+        let ro_blk = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"create_pdf\",\"arguments\":{\"output\":\"/work/nope.pdf\",\"text\":\"hi\"}}}", ro_pol, key) ?? ""
+        assert ro_blk.contains("\"isError\":true")
+    }
+}

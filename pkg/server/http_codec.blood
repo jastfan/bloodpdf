@@ -1,0 +1,152 @@
+namespace server
+
+/// Parsed HTTP/1.1 request.
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub body: str
+}
+
+/// Find offset immediately after `\r\n\r\n`.
+pub fn find_header_end(buf: [u8]) -> u64 {
+    let i: u64 = 0
+    while (i + 3u64 < buf.len()) {
+        if (buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8) {
+            return i + 4u64
+        }
+        i += 1u64
+    }
+    buf.len() + 1u64
+}
+
+/// Parse `Content-Length` header value.
+pub fn parse_content_length(hdrs: str) -> u64 {
+    let lines = hdrs.split("\r\n")
+    for line in lines {
+        let low = pdf.lower_ascii(line)
+        if (low.starts_with("content-length:")) {
+            let val = line[15..line.len()].clone().trim()
+            return pdf.parse_u64_opt(val) ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if (b >= 48u8 && b <= 57u8) { .Some(b - 48u8) }
+    else if (b >= 65u8 && b <= 70u8) { .Some((b - 65u8) + 10u8) }
+    else if (b >= 97u8 && b <= 102u8) { .Some((b - 97u8) + 10u8) }
+    else { .None }
+}
+
+/// Percent-decode a URL query parameter.
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 43u8) { out.push_byte(32u8); i += 1u64 }
+        else if (b == 37u8 && i + 2u64 < s.len()) {
+            match (hex_val(s.byte(i + 1u64)), hex_val(s.byte(i + 2u64))) {
+                (.Some(h), .Some(l)) => { out.push_byte((h << 4) | l); i += 3u64 }
+                _ => { out.push_byte(b); i += 1u64 }
+            }
+        } else { out.push_byte(b); i += 1u64 }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Parse raw HTTP/1.1 request bytes.
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let hend = raw.find("\r\n\r\n") catch { std.NotFound => return .None }
+    let head = raw[0..hend].clone()
+    let body = raw[(hend + 4u64)..raw.len()].clone()
+    let eol = head.find("\r\n") catch { std.NotFound => head.len() }
+    let first = head[0..eol].clone()
+    let parts = first.split(" ")
+    if (parts.len() < 2u64) { return .None }
+    let method = parts.get_cloned(0) ?? ""
+    let target = parts.get_cloned(1) ?? "/"
+    let path = target.clone()
+    let query = ""
+    let q = target.find("?") catch { std.NotFound => target.len() }
+    if (q < target.len()) {
+        path = target[0..q].clone()
+        query = target[(q + 1u64)..target.len()].clone()
+    }
+    .Some(HttpRequest { method: method, target: target, path: path, query: query, body: body })
+}
+
+/// Look up a query string parameter.
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if (query.is_empty()) { return .None }
+    let pairs = query.split("&")
+    for pair in pairs {
+        let eq = pair.find("=") catch { std.NotFound => pair.len() }
+        if (eq < pair.len() && pair[0..eq].clone() == key) {
+            return .Some(url_decode(pair[(eq + 1u64)..pair.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn reason(status: u64) -> str {
+    if (status == 200u64) { "OK" }
+    else if (status == 201u64) { "Created" }
+    else if (status == 204u64) { "No Content" }
+    else if (status == 400u64) { "Bad Request" }
+    else if (status == 403u64) { "Forbidden" }
+    else if (status == 404u64) { "Not Found" }
+    else if (status == 500u64) { "Internal Server Error" }
+    else { "OK" }
+}
+
+pub fn reply(fd: std.os.Fd, status: u64, content_type: str, body: str) needs { std.sys.Net, std.sys.Stdio } {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("HTTP/1.1 ")
+    hdr.push_u64(status)
+    hdr.push_byte(32u8)
+    hdr.push_str(reason(status))
+    hdr.push_str("\r\nContent-Type: ")
+    hdr.push_str(content_type)
+    hdr.push_str("\r\nContent-Length: ")
+    hdr.push_u64(body.len())
+    hdr.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nX-Powered-By: bloodpdf/0.1.0\r\nConnection: close\r\n\r\n")
+    hdr.push_str(body)
+    std.sys.Net.send(fd, hdr.view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodpdf: client write failed (status=$status)")
+    }
+}
+
+pub fn reply_json(fd: std.os.Fd, status: u64, body: str) needs { std.sys.Net, std.sys.Stdio } {
+    reply(fd, status, "application/json; charset=utf-8", body)
+}
+
+pub fn read_full_http_request(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let n0 = std.sys.Net.recv_upto(fd, mut buf, 65536u64) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if (n0 == 0u64) { return .None }
+    let chunk = std.bytes.Bytes.new()
+    let tries: u64 = 0
+    while (tries < 64u64) {
+        let hend = find_header_end(buf.view_of())
+        if (hend <= buf.len()) {
+            let as_str = buf.to_str() catch { std.Malformed => break }
+            let cl = parse_content_length(as_str[0..hend].clone())
+            if (cl == 0u64 || (buf.len() - hend) >= cl) { break }
+        }
+        chunk.clear()
+        let more = std.sys.Net.recv_upto(fd, mut chunk, 65536u64) catch {
+            std.sys.IoError { .. } => break
+        }
+        if (more == 0u64) { break }
+        buf.push_bytes(chunk.view_of())
+        tries += 1u64
+    }
+    let out = buf.to_str() catch { std.Malformed => return .None }
+    .Some(out)
+}

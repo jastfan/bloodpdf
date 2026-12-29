@@ -1,0 +1,7 @@
+Package {
+    name: "pdf"
+    version: "0.1.0"
+    deps: []
+    caps: []
+    test_caps: []
+}

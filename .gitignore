@@ -1,0 +1,13 @@
+*.exe
+*.obj
+*.pdb
+*.lib
+*.o
+.blood/
+tmp/
+scratch/
+target/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

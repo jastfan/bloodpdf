@@ -1,0 +1,133 @@
+namespace pdf
+
+/// PDF document metadata stored in the `/Info` dictionary.
+@derive(std.Json)
+pub struct Metadata {
+    pub title: str = ""
+    pub author: str = ""
+    pub subject: str = ""
+    pub keywords: str = ""
+    pub creator: str = "BloodPDF 0.1.0"
+    pub producer: str = "BloodPDF 0.1.0 (pure Blood 0.0.25)"
+    pub creation_date: str = ""
+    pub mod_date: str = ""
+}
+
+/// Text note annotation attached to a page.
+@derive(std.Json)
+pub struct Annotation {
+    pub page: u64 = 1
+    pub author: str = ""
+    pub contents: str = ""
+    pub x: i64 = 72
+    pub y: i64 = 720
+}
+
+/// Outline / bookmark entry.
+@derive(std.Json)
+pub struct Bookmark {
+    pub title: str = ""
+    pub page: u64 = 1
+}
+
+/// Parsed raw indirect object from a PDF file.
+pub struct RawObj {
+    pub num: u64
+    pub gen: u64
+    pub dict: str
+    pub raw_stream: Vec<u8>
+    pub has_stream: bool
+    pub is_flate: bool
+}
+
+/// Resolved logical page inside a `Document`.
+@derive(std.Json)
+pub struct Page {
+    pub index: u64 = 1
+    pub width: i64 = 612
+    pub height: i64 = 792
+    pub rotate: i64 = 0
+    pub content: str = ""
+    pub text: str = ""
+    pub annotation_count: u64 = 0
+    pub image_count: u64 = 0
+    pub compressed_bytes: u64 = 0
+}
+
+/// High-level parsed PDF document representation.
+pub struct Document {
+    pub version: str = "1.4"
+    pub metadata: Metadata = Metadata {}
+    pub pages: Vec<Page> = []
+    pub annotations: Vec<Annotation> = []
+    pub bookmarks: Vec<Bookmark> = []
+    pub encrypted: bool = false
+    pub object_count: u64 = 0
+    pub font_count: u64 = 0
+    pub image_count: u64 = 0
+    pub form_field_count: u64 = 0
+    pub embedded_file_count: u64 = 0
+    pub stream_count: u64 = 0
+    pub raw_bytes: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+/// JSON-serializable summary returned by `inspect` / `info` / MCP.
+@derive(std.Json)
+pub struct InspectReport {
+    pub version: str = "1.4"
+    pub pages: u64 = 0
+    pub raw_bytes: u64 = 0
+    pub object_count: u64 = 0
+    pub stream_count: u64 = 0
+    pub font_count: u64 = 0
+    pub image_count: u64 = 0
+    pub annotation_count: u64 = 0
+    pub bookmark_count: u64 = 0
+    pub form_field_count: u64 = 0
+    pub embedded_file_count: u64 = 0
+    pub encrypted: bool = false
+    pub metadata: Metadata = Metadata {}
+    pub page_sizes: Vec<str> = []
+    pub word_count: u64 = 0
+    pub char_count: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+/// Search match returned by `search_text`.
+@derive(std.Json)
+pub struct SearchHit {
+    pub page: u64 = 1
+    pub occurrences: u64 = 0
+    pub snippet: str = ""
+}
+
+/// Result summary for content-stream redaction or find/replace.
+@derive(Copy, std.Json)
+pub struct ReplaceResult {
+    pub replacements: u64 = 0
+    pub pages_modified: u64 = 0
+}
+
+/// Options for generating a new PDF from text or Markdown.
+pub struct CreateOptions {
+    pub page_size: str = "letter"
+    pub font_size: i64 = 11
+    pub margin: i64 = 56
+    pub title: str = ""
+    pub author: str = ""
+    pub subject: str = ""
+    pub watermark: str = ""
+    pub header: str = ""
+    pub footer_numbers: bool = true
+    pub compress: bool = true
+}
+
+/// Compression statistics returned by `compress`.
+@derive(Copy, std.Json)
+pub struct CompressStats {
+    pub input_bytes: u64 = 0
+    pub output_bytes: u64 = 0
+    pub saved_bytes: i64 = 0
+    pub pages: u64 = 0
+}

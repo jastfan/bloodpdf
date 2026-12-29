@@ -1,0 +1,74 @@
+namespace store
+
+/// Path sandbox enforced by MCP and the localhost API (`--read-root`, `--write-root`, `--read-only`).
+pub struct SandboxPolicy {
+    pub read_root: str = ""
+    pub write_root: str = ""
+    pub read_only: bool = false
+}
+
+/// Normalize path separators (`\` -> `/`) and collapse trailing slashes for prefix comparison.
+pub fn normalize_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_slash = false
+    let i: u64 = 0
+    while (i < path.len()) {
+        let b = path.byte(i)
+        let is_sl = b == 47u8 || b == 92u8
+        if (is_sl) {
+            if (!prev_slash) {
+                out.push_byte(47u8)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_slash = false
+        }
+        i += 1u64
+    }
+    let s = (out.to_str() catch { std.Malformed => path.clone() }).trim().clone()
+    while (s.len() > 1u64 && s.ends_with("/")) {
+        s = s[0..(s.len() - 1u64)].clone()
+    }
+    s
+}
+
+/// Return true if `path` contains a `..` parent traversal segment.
+pub fn has_traversal(path: str) -> bool {
+    let norm = normalize_path(path)
+    if (norm == "..") { return true }
+    if (norm.starts_with("../") || norm.ends_with("/..") || norm.contains("/../")) { return true }
+    false
+}
+
+priv fn is_within_root(target: str, root: str) -> bool {
+    if (root.trim().is_empty()) { return true }
+    let t = pdf.lower_ascii(normalize_path(target))
+    let r = pdf.lower_ascii(normalize_path(root))
+    if (t == r) { return true }
+    let prefix = if (r == "/") { "/" } else { "$r/" }
+    t.starts_with(prefix)
+}
+
+/// Verify read permission for `path` against `policy`.
+pub fn check_read(policy: SandboxPolicy, path: str) -> Result<str, str> {
+    let clean = path.trim()
+    if (clean.is_empty()) { return .Err("file path is empty") }
+    if (has_traversal(clean)) { return .Err("path traversal ('..') rejected by sandbox") }
+    if (!policy.read_root.trim().is_empty() && !is_within_root(clean, policy.read_root)) {
+        return .Err("read blocked outside --read-root '${policy.read_root}'")
+    }
+    .Ok(clean.clone())
+}
+
+/// Verify write permission for `path` against `policy`.
+pub fn check_write(policy: SandboxPolicy, path: str) -> Result<str, str> {
+    if (policy.read_only) { return .Err("write blocked: server is running with --read-only") }
+    let clean = path.trim()
+    if (clean.is_empty()) { return .Err("output path is empty") }
+    if (has_traversal(clean)) { return .Err("path traversal ('..') rejected by sandbox") }
+    if (!policy.write_root.trim().is_empty() && !is_within_root(clean, policy.write_root)) {
+        return .Err("write blocked outside --write-root '${policy.write_root}'")
+    }
+    .Ok(clean.clone())
+}

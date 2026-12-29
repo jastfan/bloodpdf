@@ -1,0 +1,191 @@
+namespace server
+
+/// Render the self-contained offline BloodPDF Studio UI served at `/__ui`.
+pub fn render_ui_html(port: u16, read_only: bool) -> str {
+    let p_str = std.text.show(port.to_u64())
+    let mode_lbl = if (read_only) { "read-only sandbox" } else { "offline local engine" }
+    """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>BloodPDF Studio</title>
+    <style>
+    :root{--bg:#0b0d11;--panel:#12161e;--panel2:#181d28;--border:#262d3c;--text:#eef2f7;--muted:#8d99ae;--red:#dc1f3a;--red2:#ff3b57;--ok:#22c55e;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(circle at 86% -10%,rgba(220,31,58,.15),transparent 38%),var(--bg);color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.45}
+    .top{display:flex;align-items:center;justify-content:space-between;padding:15px 28px;border-bottom:1px solid var(--border);background:rgba(11,13,17,.92);position:sticky;top:0;z-index:10}
+    .brand{display:flex;align-items:center;gap:11px}
+    .drop{width:22px;height:26px;fill:var(--red)}
+    .word{font-weight:900;letter-spacing:.07em;font-size:19px}
+    .word span{color:var(--red)}
+    .pill{font-family:var(--mono);font-size:11px;color:var(--muted);border:1px solid var(--border);padding:3px 9px;border-radius:999px;background:var(--panel)}
+    .pill.live{color:#4ade80;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}
+    .wrap{max-width:1260px;margin:0 auto;padding:24px 28px 56px;display:grid;grid-template-columns:1.1fr .9fr;gap:18px}
+    .full{grid-column:1 / -1}
+    .card{background:linear-gradient(180deg,var(--panel),#0e1219);border:1px solid var(--border);border-radius:14px;padding:18px;min-width:0}
+    h2{margin:0 0 12px;font-size:14px;letter-spacing:.03em;text-transform:uppercase;color:#cbd5e1}
+    .kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+    .kpi{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:13px 15px}
+    .kpi.hi{border-color:rgba(220,31,58,.48)}
+    .kpi .k{font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+    .kpi .v{font-family:var(--mono);font-size:23px;font-weight:800;margin-top:4px}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-bottom:10px}
+    .field{display:flex;flex-direction:column;gap:4px;flex:1;min-width:140px}
+    .field label{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+    input,select,textarea{background:#090c12;border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-family:var(--mono);font-size:12px;width:100%}
+    textarea{min-height:112px;resize:vertical}
+    button{background:var(--panel2);color:var(--text);border:1px solid var(--border);padding:8px 13px;border-radius:8px;font-weight:600;font-size:12px;cursor:pointer}
+    button:hover{background:#202736;border-color:#3e4960}
+    .primary{background:var(--red);border-color:var(--red);color:#fff}
+    .primary:hover{background:var(--red2);border-color:var(--red2)}
+    .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+    pre{background:#090b10;border:1px solid #1e2432;border-radius:10px;padding:13px;font-family:var(--mono);font-size:11.5px;max-height:360px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:#d6deeb;margin:0}
+    .tools{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+    .tool{background:var(--panel2);border:1px solid #222938;border-radius:10px;padding:10px 12px}
+    .tool b{display:block;font-size:12px;color:#fff;margin-bottom:2px}
+    .tool span{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+    .status{font-family:var(--mono);font-size:11.5px;color:#9aa7bd;margin-top:8px}
+    @media(max-width:920px){.wrap{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,1fr)}.tools{grid-template-columns:repeat(2,1fr)}}
+    </style>
+    </head>
+    <body>
+    <header class="top">
+      <div class="brand">
+        <svg class="drop" viewBox="0 0 120 150"><path d="M60 8 Q68 -2 74 12 L106 72 A50 50 0 1 1 14 72 Z"/></svg>
+        <div class="word">BLOOD<span>PDF</span></div>
+        <span class="pill">v0.1.0 &middot; 127.0.0.1:${p_str}</span>
+        <span class="pill live">${mode_lbl}</span>
+      </div>
+      <div class="btns" style="margin:0">
+        <span class="pill">24 CLI commands &middot; 20 MCP tools</span>
+      </div>
+    </header>
+    <main class="wrap">
+      <section class="kpis full">
+        <div class="kpi hi"><div class="k">Pages</div><div class="v" id="k-pages">-</div></div>
+        <div class="kpi"><div class="k">Words</div><div class="v" id="k-words">-</div></div>
+        <div class="kpi"><div class="k">Size (Bytes)</div><div class="v" id="k-bytes">-</div></div>
+        <div class="kpi"><div class="k">Objects / Streams</div><div class="v" id="k-objs">-</div></div>
+        <div class="kpi"><div class="k">PDF Version</div><div class="v" id="k-ver">-</div></div>
+      </section>
+
+      <section class="card">
+        <h2>Inspect, Search &amp; Edit Local PDF</h2>
+        <div class="row">
+          <div class="field" style="flex:2"><label>Input PDF Path</label><input id="in-path" placeholder="C:/docs/report.pdf"></div>
+          <div class="field" style="flex:2"><label>Output PDF Path</label><input id="out-path" placeholder="C:/docs/output.pdf"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>Search / Redact Text</label><input id="q-text" placeholder="keyword or secret"></div>
+          <div class="field"><label>Watermark / Pages / Deg</label><input id="opt-val" placeholder="CONFIDENTIAL or 1-2 or 90"></div>
+        </div>
+        <div class="btns">
+          <button class="primary" data-act="inspect">Inspect</button>
+          <button data-act="text">Extract Text</button>
+          <button data-act="search">Search</button>
+          <button data-act="md">To Markdown</button>
+          <button data-act="hash">SHA-256</button>
+          <button data-act="compress">Compress</button>
+          <button data-act="watermark">Watermark</button>
+          <button data-act="rotate">Rotate</button>
+          <button data-act="redact">Redact</button>
+          <button data-act="strip">Strip Meta</button>
+        </div>
+        <div class="status" id="st">Localhost only &middot; nothing leaves your machine.</div>
+      </section>
+
+      <section class="card">
+        <h2>Create PDF from Markdown / Text</h2>
+        <div class="row">
+          <div class="field"><label>Title</label><input id="c-title" placeholder="Quarterly Brief"></div>
+          <div class="field"><label>Author</label><input id="c-author" placeholder="Engineering"></div>
+          <div class="field" style="max-width:110px"><label>Size</label><select id="c-size"><option value="a4">A4</option><option value="letter">Letter</option><option value="legal">Legal</option><option value="slide">16:9 Slide</option></select></div>
+        </div>
+        <div class="field" style="margin-bottom:8px"><label>Body (# Heading, ## Sub, - Bullet)</label><textarea id="c-body"># BloodPDF Demo\n\n- Pure Blood 0.0.25 binary PDF engine\n- Real FlateDecode zlib compression\n- Offline, zero cloud uploads</textarea></div>
+        <div class="row" style="margin-bottom:0">
+          <div class="field"><label>Save As</label><input id="c-out" placeholder="C:/docs/demo.pdf"></div>
+          <button class="primary" data-act="create">Generate PDF</button>
+        </div>
+      </section>
+
+      <section class="card full">
+        <h2 id="out-title">Output Preview</h2>
+        <pre id="out-pre">Load a local PDF path above or generate a new PDF to inspect metadata, extracted text, search hits, SHA-256 digests, and compression ratios.</pre>
+      </section>
+
+      <section class="card full">
+        <h2>Built-in Capabilities (Zero Third-Party Dependencies)</h2>
+        <div class="tools">
+          <div class="tool"><b>FlateDecode Codec</b><span>std.compress.deflate zlib</span></div>
+          <div class="tool"><b>Content-Stream Redact</b><span>Removes literal text runs</span></div>
+          <div class="tool"><b>Merge / Split / Order</b><span>Re-indexes pages &amp; annots</span></div>
+          <div class="tool"><b>SHA-256 Integrity</b><span>std.crypto.sha256_into</span></div>
+          <div class="tool"><b>Markdown &amp; HTML</b><span>Clean offline export</span></div>
+          <div class="tool"><b>Watermark &amp; Stamp</b><span>Diagonal overlay + footers</span></div>
+          <div class="tool"><b>Path Sandboxing</b><span>--read/write-root &amp; RO</span></div>
+          <div class="tool"><b>20-Tool Stdio MCP</b><span>Quiet JSON-RPC 2.0</span></div>
+        </div>
+      </section>
+    </main>
+    <script>
+    const $ = (id) => document.getElementById(id);
+    function show(title, data){ $('out-title').textContent = title; $('out-pre').textContent = typeof data === 'string' ? data : JSON.stringify(data, null, 2); }
+    async function post(url, body){ const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); return r.json(); }
+    async function run(act){
+      const inp = $('in-path').value.trim(), outp = $('out-path').value.trim(), q = $('q-text').value, opt = $('opt-val').value.trim();
+      $('st').textContent = 'Running ' + act + '...';
+      let res = null;
+      if (act === 'inspect') {
+        res = await post('/api/inspect', {input: inp});
+        if (!res.error) {
+          $('k-pages').textContent = res.pages;
+          $('k-words').textContent = res.word_count;
+          $('k-bytes').textContent = res.raw_bytes;
+          $('k-objs').textContent = res.object_count + ' / ' + res.stream_count;
+          $('k-ver').textContent = 'PDF ' + res.version;
+        }
+        show('Inspect Report', res);
+      } else if (act === 'text') {
+        res = await post('/api/text', {input: inp});
+        show('Extracted Text', res.text || res);
+      } else if (act === 'search') {
+        res = await post('/api/search', {input: inp, query: q});
+        show('Search Hits', res);
+      } else if (act === 'md') {
+        res = await post('/api/markdown', {input: inp});
+        show('Markdown Export', res.markdown || res);
+      } else if (act === 'hash') {
+        res = await post('/api/hash', {input: inp});
+        show('SHA-256 Digest', res);
+      } else if (act === 'compress') {
+        res = await post('/api/compress', {input: inp, output: outp || inp});
+        show('Compression Stats', res);
+      } else if (act === 'watermark') {
+        res = await post('/api/watermark', {input: inp, output: outp || inp, text: opt || 'CONFIDENTIAL'});
+        show('Watermark Result', res);
+      } else if (act === 'rotate') {
+        res = await post('/api/rotate', {input: inp, output: outp || inp, pages: '1', degrees: parseInt(opt || '90', 10) || 90});
+        show('Rotate Result', res);
+      } else if (act === 'redact') {
+        res = await post('/api/redact', {input: inp, output: outp || inp, secret: q, replacement: '[REDACTED]'});
+        show('Redaction Result', res);
+      } else if (act === 'strip') {
+        res = await post('/api/strip-metadata', {input: inp, output: outp || inp});
+        show('Strip Metadata Result', res);
+      } else if (act === 'create') {
+        res = await post('/api/create', {output: $('c-out').value.trim(), title: $('c-title').value, author: $('c-author').value, page_size: $('c-size').value, text: $('c-body').value, markdown: true, compress: true});
+        show('Created PDF', res);
+      }
+      $('st').textContent = res && res.error ? ('Error: ' + res.error) : ('Done: ' + act);
+    }
+    document.addEventListener('click', (e) => {
+      const b = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
+      if (b) run(b.getAttribute('data-act'));
+    });
+    </script>
+    </body>
+    </html>
+    """
+}

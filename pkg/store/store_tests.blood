@@ -1,0 +1,41 @@
+namespace store
+
+test "sandbox enforces read-root write-root read-only and blocks traversal" {
+    let pol = SandboxPolicy { read_root: "/docs/in", write_root: "/docs/out", read_only: false }
+    let ok_r = match check_read(pol, "/docs/in/report.pdf") { .Ok(_) => true, .Err(_) => false }
+    assert ok_r
+    let bad_r = match check_read(pol, "/etc/passwd") { .Ok(_) => false, .Err(_) => true }
+    assert bad_r
+    let trav = match check_read(pol, "/docs/in/../secret.pdf") { .Ok(_) => false, .Err(_) => true }
+    assert trav
+    let bad_w = match check_write(pol, "/docs/in/overwrite.pdf") { .Ok(_) => false, .Err(_) => true }
+    assert bad_w
+    let ro = SandboxPolicy { read_root: "/docs", write_root: "/docs", read_only: true }
+    let ro_w = match check_write(ro, "/docs/new.pdf") { .Ok(_) => false, .Err(_) => true }
+    assert ro_w
+}
+
+test "store saves loads and hashes PDF via MemFs" {
+    provide { std.sys.MemFs } {
+        let pol = SandboxPolicy {}
+        let doc = pdf.create_document_from_text("MemFs PDF test payload", pdf.CreateOptions { title: "Mem" }, false)
+        let bytes = pdf.write_pdf(doc, true)
+        let expected_len = bytes.len()
+        let written = match save_pdf_bytes("/box/demo.pdf", bytes, pol) {
+            .Ok(n) => n
+            .Err(_) => { assert false; 0u64 }
+        }
+        assert written == expected_len
+        let loaded = match load_pdf("/box/demo.pdf", pol, pdf.default_hash_key()) {
+            .Ok(d) => d
+            .Err(_) => { assert false; pdf.Document {} }
+        }
+        assert loaded.metadata.title == "Mem"
+        assert pdf.extract_all_text(loaded, false).contains("MemFs PDF")
+        let h = match hash_file("/box/demo.pdf", pol) {
+            .Ok(s) => s
+            .Err(_) => { assert false; "" }
+        }
+        assert h.len() == 64u64
+    }
+}

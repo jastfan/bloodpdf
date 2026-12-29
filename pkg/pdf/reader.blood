@@ -1,0 +1,594 @@
+namespace pdf
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn bytes_match(data: [u8], pos: u64, pat: str) -> bool {
+    if (pos + pat.len() > data.len()) { return false }
+    let i: u64 = 0
+    while (i < pat.len()) {
+        if (data[pos + i] != pat.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_bytes_pat(data: [u8], from: u64, pat: str) -> Option<u64> {
+    if (pat.is_empty() || from + pat.len() > data.len()) { return .None }
+    let i = from
+    while (i + pat.len() <= data.len()) {
+        if (bytes_match(data, i, pat)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn slice_to_vec(data: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let end = if (to > data.len()) { data.len() } else { to }
+    let i = from
+    while (i < end) {
+        out.push(data[i])
+        i += 1
+    }
+    out
+}
+
+priv fn parse_obj_header_at(data: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    let n = data.len()
+    let i = pos
+    if (i >= n || !is_digit(data[i])) { return .None }
+    let num: u64 = 0
+    while (i < n && is_digit(data[i])) {
+        num = num * 10u64 + (data[i] - 48u8).to_u64()
+        i += 1
+        if (num > 10000000u64) { return .None }
+    }
+    if (i >= n || !is_ws_byte(data[i])) { return .None }
+    while (i < n && is_ws_byte(data[i])) { i += 1 }
+    if (i >= n || !is_digit(data[i])) { return .None }
+    let gen: u64 = 0
+    while (i < n && is_digit(data[i])) {
+        gen = gen * 10u64 + (data[i] - 48u8).to_u64()
+        i += 1
+        if (gen > 65535u64) { return .None }
+    }
+    if (i >= n || !is_ws_byte(data[i])) { return .None }
+    while (i < n && is_ws_byte(data[i])) { i += 1 }
+    if (!bytes_match(data, i, "obj")) { return .None }
+    let after = i + 3
+    if (after < n && !is_ws_byte(data[after]) && data[after] != 60u8 && data[after] != 91u8 && data[after] != 40u8 && data[after] != 47u8) {
+        return .None
+    }
+    if (pos > 0) {
+        let prev = data[pos - 1]
+        if (prev != 10u8 && prev != 13u8 && prev != 32u8 && prev != 9u8) {
+            return .None
+        }
+    }
+    .Some((num, gen, after))
+}
+
+/// Extract the value of a dictionary key (e.g. `/Title`) as a decoded string from a PDF dict slice.
+pub fn dict_get_str(dict: str, key: str) -> Option<str> {
+    let p = dict.find(key) catch { std.NotFound => return .None }
+    let i = p + key.len()
+    // Ensure key boundary isn't a longer name like `/Title2`.
+    if (i < dict.len()) {
+        let nb = dict.byte(i)
+        if ((nb >= 65u8 && nb <= 90u8) || (nb >= 97u8 && nb <= 122u8) || is_digit(nb) || nb == 95u8) {
+            return .None
+        }
+    }
+    while (i < dict.len() && is_ws_byte(dict.byte(i))) { i += 1 }
+    if (i >= dict.len()) { return .None }
+    let b = dict.byte(i)
+    if (b == 40u8) {
+        // Literal string (...) handling nested parens and backslash escapes.
+        i += 1
+        let start = i
+        let depth: u64 = 1
+        while (i < dict.len() && depth > 0) {
+            let c = dict.byte(i)
+            if (c == 92u8 && i + 1 < dict.len()) {
+                i += 2
+                continue
+            }
+            if (c == 40u8) { depth += 1 }
+            else if (c == 41u8) {
+                depth -= 1
+                if (depth == 0) {
+                    return .Some(pdf_unescape(dict[start..i].clone()))
+                }
+            }
+            i += 1
+        }
+        return .None
+    }
+    if (b == 60u8 && i + 1 < dict.len() && dict.byte(i + 1) != 60u8) {
+        // Hex string <...>
+        let start = i + 1
+        let end = start
+        while (end < dict.len() && dict.byte(end) != 62u8) { end += 1 }
+        if (end < dict.len()) {
+            return .Some(decode_pdf_hex(dict[start..end].clone()))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Extract an indirect object reference `N G R` for a dictionary key.
+pub fn dict_get_ref(dict: str, key: str) -> Option<u64> {
+    let from: u64 = 0
+    while (from < dict.len()) {
+        let tail = dict[from..dict.len()].clone()
+        let rel = tail.find(key) catch { std.NotFound => return .None }
+        let p = from + rel
+        let i = p + key.len()
+        if (i < dict.len()) {
+            let nb = dict.byte(i)
+            if ((nb >= 65u8 && nb <= 90u8) || (nb >= 97u8 && nb <= 122u8) || is_digit(nb)) {
+                from = i
+                continue
+            }
+        }
+        while (i < dict.len() && is_ws_byte(dict.byte(i))) { i += 1 }
+        let n_start = i
+        while (i < dict.len() && is_digit(dict.byte(i))) { i += 1 }
+        if (i == n_start) { return .None }
+        let obj_num = parse_u64_opt(dict[n_start..i].clone()) ?? return .None
+        while (i < dict.len() && is_ws_byte(dict.byte(i))) { i += 1 }
+        let g_start = i
+        while (i < dict.len() && is_digit(dict.byte(i))) { i += 1 }
+        if (i == g_start) { return .None }
+        while (i < dict.len() && is_ws_byte(dict.byte(i))) { i += 1 }
+        if (i < dict.len() && dict.byte(i) == 82u8) {
+            return .Some(obj_num)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Extract an integer value for a dictionary key (e.g. `/Rotate 90`).
+pub fn dict_get_int(dict: str, key: str) -> Option<i64> {
+    let p = dict.find(key) catch { std.NotFound => return .None }
+    let i = p + key.len()
+    if (i < dict.len()) {
+        let nb = dict.byte(i)
+        if ((nb >= 65u8 && nb <= 90u8) || (nb >= 97u8 && nb <= 122u8) || is_digit(nb)) {
+            return .None
+        }
+    }
+    while (i < dict.len() && is_ws_byte(dict.byte(i))) { i += 1 }
+    if (i >= dict.len()) { return .None }
+    parse_i64_trunc(dict[i..dict.len()].clone())
+}
+
+/// Extract all indirect object numbers referenced inside a named array key (e.g. `/Kids [ 3 0 R 4 0 R ]` or `/Contents [ ... ]`).
+pub fn dict_get_refs_array(dict: str, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let p = dict.find(key) catch { std.NotFound => return out }
+    let i = p + key.len()
+    while (i < dict.len() && is_ws_byte(dict.byte(i))) { i += 1 }
+    if (i >= dict.len()) { return out }
+    if (dict.byte(i) != 91u8) {
+        // Single indirect reference fallback (e.g. `/Contents 5 0 R`)
+        match dict_get_ref(dict[p..dict.len()].clone(), key) {
+            .Some(r) => out.push(r)
+            .None => ()
+        }
+        return out
+    }
+    i += 1
+    let start = i
+    while (i < dict.len() && dict.byte(i) != 93u8) { i += 1 }
+    let inner = dict[start..i].clone()
+    let toks = inner.split("R")
+    for raw in toks {
+        let t = raw.trim()
+        if (t.is_empty()) { continue }
+        let sp = t.split(" ")
+        if (sp.len() >= 2) {
+            let n_tok = sp.get_cloned(sp.len() - 2) ?? ""
+            match parse_u64_opt(n_tok) {
+                .Some(num) => out.push(num)
+                .None => ()
+            }
+        }
+    }
+    out
+}
+
+/// Extract `[x0 y0 x1 y1]` MediaBox width/height in points.
+pub fn parse_mediabox(dict: str) -> Option<(i64, i64)> {
+    let p = dict.find("/MediaBox") catch { std.NotFound => return .None }
+    let i = p + 9
+    while (i < dict.len() && dict.byte(i) != 91u8) { i += 1 }
+    if (i >= dict.len()) { return .None }
+    i += 1
+    let end = i
+    while (end < dict.len() && dict.byte(end) != 93u8) { end += 1 }
+    let nums_s = dict[i..end].clone().trim()
+    let parts = nums_s.split(" ")
+    let vals: Vec<i64> = []
+    for pt in parts {
+        let clean = pt.trim()
+        if (clean.is_empty()) { continue }
+        match parse_i64_trunc(clean) {
+            .Some(v) => vals.push(v)
+            .None => ()
+        }
+    }
+    if (vals.len() >= 4) {
+        let w = (vals.get_cloned(2) ?? 612i64) - (vals.get_cloned(0) ?? 0i64)
+        let h = (vals.get_cloned(3) ?? 792i64) - (vals.get_cloned(1) ?? 0i64)
+        let aw = if (w < 0i64) { 0i64 - w } else { w }
+        let ah = if (h < 0i64) { 0i64 - h } else { h }
+        if (aw > 0i64 && ah > 0i64) {
+            return .Some((aw, ah))
+        }
+    }
+    .None
+}
+
+priv fn has_type_token(dict: str, type_name: str) -> bool {
+    let p = dict.find("/Type") catch { std.NotFound => return false }
+    let i = p + 5
+    while (i < dict.len() && is_ws_byte(dict.byte(i))) { i += 1 }
+    let tail = dict[i..dict.len()].clone()
+    if (!tail.starts_with(type_name)) { return false }
+    if (tail.len() > type_name.len()) {
+        let nb = tail.byte(type_name.len())
+        if ((nb >= 65u8 && nb <= 90u8) || (nb >= 97u8 && nb <= 122u8) || is_digit(nb)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_flate_dict(dict: str) -> bool {
+    dict.contains("/FlateDecode") || dict.contains("/Fl")
+}
+
+priv fn decode_stream_bytes(obj: RawObj) -> Result<Vec<u8>, str> {
+    if (!obj.has_stream) { return .Ok([]) }
+    if (!obj.is_flate) { return .Ok(obj.raw_stream.clone()) }
+    let opts = std.compress.deflate.Options { max_out: 33_554_432u64, max_blocks: 200_000u64, size_hint: 0u64 }
+    let inflated = std.compress.deflate.inflate_zlib(obj.raw_stream.view_of(), opts) catch {
+        _ => return .Err("failed to inflate FlateDecode stream in object ${obj.num}")
+    }
+    .Ok(inflated)
+}
+
+priv fn collect_page_nums(
+    obj_map: std.SecureMap<u64, RawObj>,
+    node_num: u64,
+    depth: u64,
+    mut out: Vec<u64>,
+    inh_w: i64,
+    inh_h: i64,
+    inh_rot: i64,
+    mut meta_w: std.SecureMap<u64, i64>,
+    mut meta_h: std.SecureMap<u64, i64>,
+    mut meta_rot: std.SecureMap<u64, i64>,
+) {
+    if (depth > 32u64 || out.len() > 2000u64) { return }
+    let node = match obj_map.get_cloned(node_num) {
+        .Some(o) => o
+        .None => return
+    }
+    let w = inh_w
+    let h = inh_h
+    match parse_mediabox(node.dict) {
+        .Some((mw, mh)) => { w = mw; h = mh }
+        .None => ()
+    }
+    let rot = match dict_get_int(node.dict, "/Rotate") {
+        .Some(r) => r
+        .None => inh_rot
+    }
+    if (has_type_token(node.dict, "/Page")) {
+        out.push(node_num)
+        meta_w.insert(node_num, w)
+        meta_h.insert(node_num, h)
+        meta_rot.insert(node_num, rot)
+        return
+    }
+    let kids = dict_get_refs_array(node.dict, "/Kids")
+    for k in kids {
+        collect_page_nums(obj_map, k, depth + 1u64, mut out, w, h, rot, mut meta_w, mut meta_h, mut meta_rot)
+    }
+}
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    if (needle.is_empty()) { return 0u64 }
+    let n: u64 = 0
+    let from: u64 = 0
+    while (from < hay.len()) {
+        let tail = hay[from..hay.len()].clone()
+        let rel = tail.find(needle) catch { std.NotFound => break }
+        n += 1
+        from = from + rel + needle.len()
+    }
+    n
+}
+
+/// Parse a raw PDF byte buffer into a structured `Document`.
+pub fn parse_pdf(data: [u8], hash_key: std.crypto.SipKey) -> Result<Document, str> {
+    if (data.len() < 8u64 || !bytes_match(data, 0u64, "%PDF-")) {
+        return .Err("not a valid PDF file (missing %PDF- header)")
+    }
+    let ver_len: u64 = if (data.len() >= 8u64) { 3u64 } else { 0u64 }
+    let version = bytes_to_latin_str(slice_to_vec(data, 5u64, 5u64 + ver_len).view_of())
+
+    let obj_map: std.SecureMap<u64, RawObj> = std.SecureMap.with_key(hash_key)
+    let order: Vec<u64> = []
+    let pos: u64 = 0
+    let n = data.len()
+    let stream_count: u64 = 0
+    let font_count: u64 = 0
+    let image_count: u64 = 0
+    let form_count: u64 = 0
+    let embed_count: u64 = 0
+    let encrypted = false
+    let catalog_num: u64 = 0
+    let info_num: u64 = 0
+
+    // Scan trailer /Root and /Info hints first (use last occurrence for incremental updates).
+    let t_from: u64 = 0
+    while (t_from < n) {
+        match find_bytes_pat(data, t_from, "trailer") {
+            .Some(tp) => {
+                let end_t = if (tp + 512u64 < n) { tp + 512u64 } else { n }
+                let t_str = bytes_to_latin_str(slice_to_vec(data, tp, end_t).view_of())
+                match dict_get_ref(t_str, "/Root") {
+                    .Some(rn) => { catalog_num = rn }
+                    .None => ()
+                }
+                match dict_get_ref(t_str, "/Info") {
+                    .Some(in_n) => { info_num = in_n }
+                    .None => ()
+                }
+                if (t_str.contains("/Encrypt")) { encrypted = true }
+                t_from = tp + 7u64
+            }
+            .None => break
+        }
+    }
+
+    // Scan all indirect objects `N G obj ... endobj`.
+    while (pos < n) {
+        if (is_digit(data[pos])) {
+            match parse_obj_header_at(data, pos) {
+                .Some((num, gen, body_start)) => {
+                    let s_pos_opt = find_bytes_pat(data, body_start, "stream")
+                    let e_pos_opt = find_bytes_pat(data, body_start, "endobj")
+                    let end_obj = e_pos_opt ?? n
+                    let has_stream = false
+                    let dict_end = end_obj
+                    let raw_stream: Vec<u8> = []
+                    let next_pos = if (end_obj + 6u64 <= n) { end_obj + 6u64 } else { n }
+
+                    match s_pos_opt {
+                        .Some(sp) => {
+                            if (sp < end_obj) {
+                                has_stream = true
+                                dict_end = sp
+                                let data_start = sp + 6u64
+                                if (data_start + 1u64 < n && data[data_start] == 13u8 && data[data_start + 1u64] == 10u8) {
+                                    data_start += 2u64
+                                } else if (data_start < n && (data[data_start] == 10u8 || data[data_start] == 13u8)) {
+                                    data_start += 1u64
+                                }
+                                let end_s = find_bytes_pat(data, data_start, "endstream") ?? end_obj
+                                let trim_end = end_s
+                                if (trim_end > data_start && data[trim_end - 1u64] == 10u8) { trim_end -= 1u64 }
+                                if (trim_end > data_start && data[trim_end - 1u64] == 13u8) { trim_end -= 1u64 }
+                                raw_stream = slice_to_vec(data, data_start, trim_end)
+                                let after_es = find_bytes_pat(data, end_s, "endobj") ?? end_s
+                                next_pos = if (after_es + 6u64 <= n) { after_es + 6u64 } else { n }
+                            }
+                        }
+                        .None => ()
+                    }
+
+                    let dict_str = bytes_to_latin_str(slice_to_vec(data, body_start, dict_end).view_of())
+                    let is_flate = has_stream && is_flate_dict(dict_str)
+                    let prev_exists = obj_map.contains(num)
+                    obj_map.insert(num, RawObj {
+                        num: num,
+                        gen: gen,
+                        dict: dict_str.clone(),
+                        raw_stream: raw_stream,
+                        has_stream: has_stream,
+                        is_flate: is_flate,
+                    })
+                    if (!prev_exists) { order.push(num) }
+
+                    if (has_stream) { stream_count += 1 }
+                    if (has_type_token(dict_str, "/Catalog") && catalog_num == 0u64) { catalog_num = num }
+                    if (has_type_token(dict_str, "/Font")) { font_count += 1 }
+                    if (dict_str.contains("/Subtype /Image") || dict_str.contains("/Subtype/Image")) { image_count += 1 }
+                    if (dict_str.contains("/Subtype /Widget") || dict_str.contains("/Subtype/Widget")) { form_count += 1 }
+                    if (dict_str.contains("/EmbeddedFiles") || dict_str.contains("/Filespec")) { embed_count += 1 }
+                    pos = next_pos
+                    continue
+                }
+                .None => ()
+            }
+        }
+        pos += 1u64
+    }
+
+    let warnings: Vec<str> = []
+    if (encrypted) {
+        warnings.push("PDF declares /Encrypt — encrypted streams cannot be decoded in v0.1.0")
+    }
+
+    // Metadata from /Info
+    let meta = Metadata { creator: "", producer: "" }
+    if (info_num > 0u64) {
+        match obj_map.get_cloned(info_num) {
+            .Some(io) => {
+                meta.title = dict_get_str(io.dict, "/Title") ?? ""
+                meta.author = dict_get_str(io.dict, "/Author") ?? ""
+                meta.subject = dict_get_str(io.dict, "/Subject") ?? ""
+                meta.keywords = dict_get_str(io.dict, "/Keywords") ?? ""
+                meta.creator = dict_get_str(io.dict, "/Creator") ?? ""
+                meta.producer = dict_get_str(io.dict, "/Producer") ?? ""
+                meta.creation_date = dict_get_str(io.dict, "/CreationDate") ?? ""
+                meta.mod_date = dict_get_str(io.dict, "/ModDate") ?? ""
+            }
+            .None => ()
+        }
+    }
+
+    // Walk Catalog -> Pages -> Kids
+    let page_nums: Vec<u64> = []
+    let mw: std.SecureMap<u64, i64> = std.SecureMap.with_key(hash_key)
+    let mh: std.SecureMap<u64, i64> = std.SecureMap.with_key(hash_key)
+    let mr: std.SecureMap<u64, i64> = std.SecureMap.with_key(hash_key)
+    if (catalog_num > 0u64) {
+        match obj_map.get_view(catalog_num) {
+            .Some(cat) => {
+                match dict_get_ref(cat.dict, "/Pages") {
+                    .Some(pages_root) => {
+                        collect_page_nums(obj_map, pages_root, 0u64, mut page_nums, 612i64, 792i64, 0i64, mut mw, mut mh, mut mr)
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    }
+    // Fallback: scan object table for `/Type /Page` objects if Catalog/Pages tree was incomplete.
+    if (page_nums.is_empty()) {
+        for num in order {
+            match obj_map.get_view(num) {
+                .Some(o) => {
+                    if (has_type_token(o.dict, "/Page")) {
+                        page_nums.push(num)
+                        match parse_mediabox(o.dict) {
+                            .Some((pw, ph)) => { mw.insert(num, pw); mh.insert(num, ph) }
+                            .None => { mw.insert(num, 612i64); mh.insert(num, 792i64) }
+                        }
+                        mr.insert(num, dict_get_int(o.dict, "/Rotate") ?? 0i64)
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+
+    let pages: Vec<Page> = []
+    let annotations: Vec<Annotation> = []
+    let idx: u64 = 1
+    for pnum in page_nums {
+        let pobj = match obj_map.get_view(pnum) {
+            .Some(o) => o
+            .None => continue
+        }
+        let pw = mw.get_cloned(pnum) ?? 612i64
+        let ph = mh.get_cloned(pnum) ?? 792i64
+        let prot = mr.get_cloned(pnum) ?? 0i64
+
+        // Decode page content stream(s)
+        let content_refs = dict_get_refs_array(pobj.dict, "/Contents")
+        let combined = std.bytes.Bytes.new()
+        let comp_bytes: u64 = 0
+        for cref in content_refs {
+            match obj_map.get_cloned(cref) {
+                .Some(cobj) => {
+                    comp_bytes += cobj.raw_stream.len()
+                    match decode_stream_bytes(cobj) {
+                        .Ok(dec) => {
+                            if (combined.len() > 0u64) { combined.push_byte(10u8) }
+                            combined.push_str(bytes_to_latin_str(dec.view_of()))
+                        }
+                        .Err(wmsg) => warnings.push(wmsg)
+                    }
+                }
+                .None => ()
+            }
+        }
+        let content_str = combined.to_str() catch { std.Malformed => "<content-utf8-error>" }
+        let extracted = extract_text_from_stream(content_str)
+
+        // Read page annotations
+        let annot_refs = dict_get_refs_array(pobj.dict, "/Annots")
+        for aref in annot_refs {
+            match obj_map.get_cloned(aref) {
+                .Some(aobj) => {
+                    let msg = dict_get_str(aobj.dict, "/Contents") ?? ""
+                    let auth = dict_get_str(aobj.dict, "/T") ?? ""
+                    if (!msg.is_empty()) {
+                        annotations.push(Annotation {
+                            page: idx,
+                            author: auth,
+                            contents: msg,
+                            x: 72i64,
+                            y: 720i64,
+                        })
+                    }
+                }
+                .None => ()
+            }
+        }
+
+        let p_imgs = count_substr(pobj.dict, "/XObject")
+        pages.push(Page {
+            index: idx,
+            width: pw,
+            height: ph,
+            rotate: prot,
+            content: content_str,
+            text: extracted,
+            annotation_count: annot_refs.len(),
+            image_count: p_imgs,
+            compressed_bytes: comp_bytes,
+        })
+        idx += 1u64
+    }
+
+    // Collect basic /Outlines bookmarks
+    let bookmarks: Vec<Bookmark> = []
+    for num in order {
+        match obj_map.get_view(num) {
+            .Some(o) => {
+                if (o.dict.contains("/Title") && (o.dict.contains("/Dest") || o.dict.contains("/A ") || o.dict.contains("/Parent"))) {
+                    if (!has_type_token(o.dict, "/Catalog") && num != info_num) {
+                        match dict_get_str(o.dict, "/Title") {
+                            .Some(bt) => {
+                                if (!bt.trim().is_empty()) {
+                                    bookmarks.push(Bookmark { title: bt, page: 1u64 })
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+
+    .Ok(Document {
+        version: version,
+        metadata: meta,
+        pages: pages,
+        annotations: annotations,
+        bookmarks: bookmarks,
+        encrypted: encrypted,
+        object_count: order.len(),
+        font_count: font_count,
+        image_count: image_count,
+        form_field_count: form_count,
+        embedded_file_count: embed_count,
+        stream_count: stream_count,
+        raw_bytes: data.len(),
+        warnings: warnings,
+    })
+}

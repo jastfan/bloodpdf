@@ -1,0 +1,154 @@
+namespace server
+
+/// Dispatch all `/__ui` and `/api/*` endpoints strictly enforcing `policy`.
+pub fn handle_api(fd: std.os.Fd, policy: store.SandboxPolicy, req: HttpRequest, port: u16, hash_key: std.crypto.SipKey) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let p = req.path
+    if (p == "/" || p == "/__ui" || p == "/ui") {
+        reply(fd, 200u64, "text/html; charset=utf-8", render_ui_html(port, policy.read_only))
+        return
+    }
+    if (p == "/api/health" && req.method == "GET") {
+        let ro_s = if (policy.read_only) { "true" } else { "false" }
+        let body = "{\"ok\":true,\"name\":\"bloodpdf\",\"version\":\"0.1.0\",\"read_only\":$ro_s,\"host\":\"127.0.0.1:$port\"}"
+        reply_json(fd, 200u64, body)
+        return
+    }
+    if (p == "/api/create" && req.method == "POST") {
+        let outp = pdf.json_field_str(req.body, "output") ?? ""
+        let text = pdf.json_field_str(req.body, "text") ?? ""
+        let is_md = pdf.json_field_bool(req.body, "markdown") ?? true
+        let opts = pdf.CreateOptions {
+            page_size: pdf.json_field_str(req.body, "page_size") ?? "a4",
+            title: pdf.json_field_str(req.body, "title") ?? "",
+            author: pdf.json_field_str(req.body, "author") ?? "",
+            watermark: pdf.json_field_str(req.body, "watermark") ?? "",
+            header: pdf.json_field_str(req.body, "header") ?? "",
+            compress: pdf.json_field_bool(req.body, "compress") ?? true,
+        }
+        let doc = pdf.create_document_from_text(text, opts, is_md)
+        let bytes = pdf.write_pdf(doc, opts.compress)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => reply_json(fd, 201u64, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"pages\":${doc.pages.len()}}")
+            .Err(e) => reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}")
+        }
+        return
+    }
+    if (p == "/api/merge" && req.method == "POST") {
+        let pa = pdf.json_field_str(req.body, "path_a") ?? ""
+        let pb = pdf.json_field_str(req.body, "path_b") ?? ""
+        let outp = pdf.json_field_str(req.body, "output") ?? ""
+        let da = match store.load_pdf(pa, policy, hash_key) { .Ok(d) => d, .Err(e) => { reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}"); return } }
+        let db = match store.load_pdf(pb, policy, hash_key) { .Ok(d) => d, .Err(e) => { reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}"); return } }
+        let merged = pdf.merge_documents([da, db])
+        let bytes = pdf.write_pdf(merged, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => reply_json(fd, 200u64, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"pages\":${merged.pages.len()}}")
+            .Err(e) => reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}")
+        }
+        return
+    }
+    if (p == "/api/hash" && req.method == "POST") {
+        let inp = pdf.json_field_str(req.body, "input") ?? ""
+        match store.hash_file(inp, policy) {
+            .Ok(h) => reply_json(fd, 200u64, "{\"path\":${pdf.json_quote(inp)},\"sha256\":${pdf.json_quote(h)}}")
+            .Err(e) => reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}")
+        }
+        return
+    }
+    if (p == "/api/inspect" || p == "/api/text" || p == "/api/search" || p == "/api/markdown" || p == "/api/html" || p == "/api/redact" || p == "/api/watermark" || p == "/api/rotate" || p == "/api/compress" || p == "/api/split" || p == "/api/strip-metadata") {
+        let inp = pdf.json_field_str(req.body, "input") ?? ""
+        let outp = pdf.json_field_str(req.body, "output") ?? ""
+        let doc = match store.load_pdf(inp, policy, hash_key) {
+            .Ok(d) => d
+            .Err(e) => { reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}"); return }
+        }
+        if (p == "/api/inspect") {
+            reply_json(fd, 200u64, std.json.encode(pdf.inspect_document(doc)))
+            return
+        }
+        if (p == "/api/text") {
+            let txt = pdf.extract_all_text(doc, true)
+            reply_json(fd, 200u64, "{\"text\":${pdf.json_quote(txt)}}")
+            return
+        }
+        if (p == "/api/search") {
+            let q = pdf.json_field_str(req.body, "query") ?? ""
+            reply_json(fd, 200u64, std.json.encode(pdf.search_document(doc, q)))
+            return
+        }
+        if (p == "/api/markdown") {
+            reply_json(fd, 200u64, "{\"markdown\":${pdf.json_quote(pdf.to_markdown(doc))}}")
+            return
+        }
+        if (p == "/api/html") {
+            reply_json(fd, 200u64, "{\"html\":${pdf.json_quote(pdf.to_html(doc))}}")
+            return
+        }
+        if (p == "/api/redact") {
+            let secret = pdf.json_field_str(req.body, "secret") ?? ""
+            let mask = pdf.json_field_str(req.body, "replacement") ?? "[REDACTED]"
+            let rr = pdf.redact_text_in_doc(mut doc, secret, mask)
+            let bytes = pdf.write_pdf(doc, true)
+            match store.save_pdf_bytes(outp, bytes, policy) {
+                .Ok(n) => reply_json(fd, 200u64, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"replacements\":${rr.replacements},\"pages_modified\":${rr.pages_modified}}")
+                .Err(e) => reply_json(fd, 403u64, "{\"error\":${pdf.json_quote(e)}}")
+            }
+            return
+        }
+        if (p == "/api/watermark") {
+            let w = pdf.json_field_str(req.body, "text") ?? "CONFIDENTIAL"
+            pdf.apply_watermark(mut doc, w)
+            let bytes = pdf.write_pdf(doc, true)
+            match store.save_pdf_bytes(outp, bytes, policy) {
+                .Ok(n) => reply_json(fd, 200u64, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}")
+                .Err(e) => reply_json(fd, 403u64, "{\"error\":${pdf.json_quote(e)}}")
+            }
+            return
+        }
+        if (p == "/api/rotate") {
+            let spec = pdf.json_field_str(req.body, "pages") ?? "1"
+            let deg = (pdf.json_field_u64(req.body, "degrees") ?? 90u64).to_i64()
+            let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => { reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}"); return } }
+            pdf.rotate_pages(mut doc, nums, deg)
+            let bytes = pdf.write_pdf(doc, true)
+            match store.save_pdf_bytes(outp, bytes, policy) {
+                .Ok(n) => reply_json(fd, 200u64, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}")
+                .Err(e) => reply_json(fd, 403u64, "{\"error\":${pdf.json_quote(e)}}")
+            }
+            return
+        }
+        if (p == "/api/split") {
+            let spec = pdf.json_field_str(req.body, "pages") ?? "1"
+            let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => { reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}"); return } }
+            let ndoc = match pdf.select_pages(doc, nums) { .Ok(d) => d, .Err(e) => { reply_json(fd, 400u64, "{\"error\":${pdf.json_quote(e)}}"); return } }
+            let bytes = pdf.write_pdf(ndoc, true)
+            match store.save_pdf_bytes(outp, bytes, policy) {
+                .Ok(n) => reply_json(fd, 200u64, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"pages\":${ndoc.pages.len()}}")
+                .Err(e) => reply_json(fd, 403u64, "{\"error\":${pdf.json_quote(e)}}")
+            }
+            return
+        }
+        if (p == "/api/strip-metadata") {
+            pdf.strip_metadata(mut doc)
+            let bytes = pdf.write_pdf(doc, true)
+            match store.save_pdf_bytes(outp, bytes, policy) {
+                .Ok(n) => reply_json(fd, 200u64, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}")
+                .Err(e) => reply_json(fd, 403u64, "{\"error\":${pdf.json_quote(e)}}")
+            }
+            return
+        }
+        if (p == "/api/compress") {
+            let in_b = doc.raw_bytes
+            let bytes = pdf.write_pdf(doc, true)
+            match store.save_pdf_bytes(outp, bytes, policy) {
+                .Ok(n) => {
+                    let saved = in_b.to_i64() - n.to_i64()
+                    reply_json(fd, 200u64, "{\"output\":${pdf.json_quote(outp)},\"input_bytes\":$in_b,\"output_bytes\":$n,\"saved_bytes\":$saved}")
+                }
+                .Err(e) => reply_json(fd, 403u64, "{\"error\":${pdf.json_quote(e)}}")
+            }
+            return
+        }
+    }
+    reply_json(fd, 404u64, "{\"error\":\"not found\",\"path\":${pdf.json_quote(p)}}")
+}

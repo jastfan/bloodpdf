@@ -1,0 +1,10 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "pdf", caps: [] }
+        Dep { name: "store", caps: [.Fs] }
+    ]
+    caps: [.Fs, .Net, .Stdio]
+    test_caps: [.Fs]
+}

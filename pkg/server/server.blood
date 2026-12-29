@@ -1,0 +1,28 @@
+namespace server
+
+/// Start localhost-only BloodPDF HTTP API + offline Studio UI on `127.0.0.1:<port>`.
+pub fn serve_api(policy: store.SandboxPolicy, port: u16, hash_key: std.crypto.SipKey) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Stdio.eprintln("bloodpdf 0.1.0 listening on http://127.0.0.1:$port (UI: http://127.0.0.1:$port/__ui, read_only=${policy.read_only})")
+    while (true) {
+        let client = std.sys.Net.accept(listener)?
+        match read_full_http_request(client) {
+            .Some(raw) => {
+                match parse_http_request(raw) {
+                    .Some(req) => {
+                        if (req.method == "OPTIONS") { reply(client, 204u64, "text/plain", "") }
+                        else { handle_api(client, policy, req, port, hash_key) }
+                    }
+                    .None => reply_json(client, 400u64, "{\"error\":\"malformed http request\"}")
+                }
+            }
+            .None => ()
+        }
+        std.sys.Net.shutdown_write(client) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodpdf: client shutdown skipped")
+        }
+        std.sys.Net.close_quiet(move client)
+    }
+}

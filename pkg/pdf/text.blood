@@ -1,0 +1,287 @@
+namespace pdf
+
+/// Extract readable text from a decoded PDF content stream (`Tj`, `TJ`, `'`, `"`, `T*`, `Td`, `Tm`).
+pub fn extract_text_from_stream(stream: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_bt = false
+    let i: u64 = 0
+    let n = stream.len()
+    let line_has_text = false
+
+    while (i < n) {
+        let b = stream.byte(i)
+        if (b == 37u8) {
+            // Skip PDF comment to EOL
+            while (i < n && stream.byte(i) != 10u8 && stream.byte(i) != 13u8) { i += 1 }
+            continue
+        }
+        if (b == 66u8 && i + 1 < n && stream.byte(i + 1) == 84u8) {
+            let prev_ok = i == 0u64 || is_ws_byte(stream.byte(i - 1u64))
+            let next_ok = i + 2 >= n || is_ws_byte(stream.byte(i + 2u64))
+            if (prev_ok && next_ok) {
+                in_bt = true
+                i += 2
+                continue
+            }
+        }
+        if (b == 69u8 && i + 1 < n && stream.byte(i + 1) == 84u8) {
+            let prev_ok = i == 0u64 || is_ws_byte(stream.byte(i - 1u64))
+            let next_ok = i + 2 >= n || is_ws_byte(stream.byte(i + 2u64))
+            if (prev_ok && next_ok) {
+                if (line_has_text) {
+                    out.push_byte(10u8)
+                    line_has_text = false
+                }
+                in_bt = false
+                i += 2
+                continue
+            }
+        }
+        if (in_bt) {
+            if (b == 40u8) {
+                // Literal string (...)
+                i += 1
+                let start = i
+                let depth: u64 = 1
+                while (i < n && depth > 0) {
+                    let c = stream.byte(i)
+                    if (c == 92u8 && i + 1 < n) { i += 2; continue }
+                    if (c == 40u8) { depth += 1 }
+                    else if (c == 41u8) {
+                        depth -= 1
+                        if (depth == 0) {
+                            let piece = pdf_unescape(stream[start..i].clone())
+                            if (!piece.is_empty()) {
+                                out.push_str(piece)
+                                line_has_text = true
+                            }
+                            i += 1
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if (b == 60u8 && i + 1 < n && stream.byte(i + 1) != 60u8) {
+                // Hex string <...>
+                i += 1
+                let start = i
+                while (i < n && stream.byte(i) != 62u8) { i += 1 }
+                let piece = decode_pdf_hex(stream[start..i].clone())
+                if (!piece.is_empty()) {
+                    out.push_str(piece)
+                    line_has_text = true
+                }
+                if (i < n) { i += 1 }
+                continue
+            }
+            if (b == 84u8 && i + 1 < n) {
+                let nb = stream.byte(i + 1)
+                if (nb == 42u8 || nb == 100u8 || nb == 68u8 || nb == 109u8) {
+                    // T*, Td, TD, Tm -> newline separator if current line already has text
+                    if (line_has_text) {
+                        out.push_byte(10u8)
+                        line_has_text = false
+                    }
+                    i += 2
+                    continue
+                }
+            }
+            if (b == 39u8 && line_has_text) {
+                out.push_byte(10u8)
+                line_has_text = false
+            }
+        }
+        i += 1
+    }
+    (out.to_str() catch { std.Malformed => "<stream-utf8-error>" }).trim().clone()
+}
+
+/// Extract concatenated plain text across all pages with optional page markers.
+pub fn extract_all_text(doc: Document, page_markers: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for pg in doc.pages {
+        if (page_markers) {
+            if (out.len() > 0u64) { out.push_str("\n\n") }
+            out.push_str("--- Page ${pg.index} ---\n")
+        } else if (out.len() > 0u64) {
+            out.push_str("\n\n")
+        }
+        out.push_str(pg.text)
+    }
+    out.to_str() catch { std.Malformed => "<utf8-error>" }
+}
+
+priv fn count_words(text: str) -> u64 {
+    let count: u64 = 0
+    let in_word = false
+    let i: u64 = 0
+    while (i < text.len()) {
+        let b = text.byte(i)
+        let ws = is_ws_byte(b)
+        if (!ws && !in_word) {
+            count += 1
+            in_word = true
+        } else if (ws) {
+            in_word = false
+        }
+        i += 1
+    }
+    count
+}
+
+/// Build a JSON-serializable `InspectReport` summarizing a parsed `Document`.
+pub fn inspect_document(doc: Document) -> InspectReport {
+    let sizes: Vec<str> = []
+    let words: u64 = 0
+    let chars: u64 = 0
+    for pg in doc.pages {
+        sizes.push("${pg.width}x${pg.height} rot=${pg.rotate}")
+        words += count_words(pg.text)
+        chars += pg.text.len()
+    }
+    InspectReport {
+        version: doc.version.clone(),
+        pages: doc.pages.len(),
+        raw_bytes: doc.raw_bytes,
+        object_count: doc.object_count,
+        stream_count: doc.stream_count,
+        font_count: doc.font_count,
+        image_count: doc.image_count,
+        annotation_count: doc.annotations.len(),
+        bookmark_count: doc.bookmarks.len(),
+        form_field_count: doc.form_field_count,
+        embedded_file_count: doc.embedded_file_count,
+        encrypted: doc.encrypted,
+        metadata: doc.metadata.clone(),
+        page_sizes: sizes,
+        word_count: words,
+        char_count: chars,
+        warnings: doc.warnings.clone(),
+    }
+}
+
+/// Search for `query` (case-insensitive) across all pages, returning hit counts and snippets.
+pub fn search_document(doc: Document, query: str) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    let q_low = lower_ascii(query.trim())
+    if (q_low.is_empty()) { return hits }
+    for pg in doc.pages {
+        let t_low = lower_ascii(pg.text)
+        let count: u64 = 0
+        let first_pos: u64 = 0
+        let has_first = false
+        let from: u64 = 0
+        while (from < t_low.len()) {
+            let tail = t_low[from..t_low.len()].clone()
+            let rel = tail.find(q_low) catch { std.NotFound => break }
+            let abs_p = from + rel
+            if (!has_first) { first_pos = abs_p; has_first = true }
+            count += 1
+            from = abs_p + q_low.len()
+        }
+        if (count > 0u64) {
+            let start = if (first_pos > 40u64) { first_pos - 40u64 } else { 0u64 }
+            let end = if (first_pos + q_low.len() + 60u64 < pg.text.len()) {
+                first_pos + q_low.len() + 60u64
+            } else {
+                pg.text.len()
+            }
+            let safe_s = pg.text.floor_char_boundary(start)
+            let safe_e = pg.text.floor_char_boundary(end)
+            let snip = pg.text[safe_s..safe_e].clone()
+            let (clean_snip, _) = replace_all(snip, "\n", " ")
+            hits.push(SearchHit {
+                page: pg.index,
+                occurrences: count,
+                snippet: clean_snip.trim().clone(),
+            })
+        }
+    }
+    hits
+}
+
+/// Export document metadata and extracted page text as Markdown.
+pub fn to_markdown(doc: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    if (!doc.metadata.title.trim().is_empty()) {
+        out.push_str("# ${doc.metadata.title}\n\n")
+    }
+    if (!doc.metadata.author.trim().is_empty()) {
+        out.push_str("**Author:** ${doc.metadata.author}  \n")
+    }
+    if (!doc.metadata.subject.trim().is_empty()) {
+        out.push_str("**Subject:** ${doc.metadata.subject}  \n")
+    }
+    if (out.len() > 0u64) { out.push_str("\n---\n\n") }
+    for pg in doc.pages {
+        out.push_str("## Page ${pg.index}\n\n")
+        if (pg.text.trim().is_empty()) {
+            out.push_str("_(no extractable text)_\n\n")
+        } else {
+            out.push_str(pg.text)
+            out.push_str("\n\n")
+        }
+    }
+    if (!doc.annotations.is_empty()) {
+        out.push_str("## Annotations\n\n")
+        for an in doc.annotations {
+            let who = if (an.author.is_empty()) { "note" } else { an.author.clone() }
+            out.push_str("- **Page ${an.page} ($who):** ${an.contents}\n")
+        }
+    }
+    out.to_str() catch { std.Malformed => "<utf8-error>" }
+}
+
+/// Export document metadata and extracted text as a self-contained HTML file.
+pub fn to_html(doc: Document) -> str {
+    let title = if (doc.metadata.title.trim().is_empty()) { "BloodPDF Export" } else { doc.metadata.title.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>")
+    out.push_str(html_escape(title))
+    out.push_str("</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 20px;line-height:1.55;color:#111827;background:#f8fafc}article{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:24px;margin:18px 0}h2{margin:0 0 12px;font-size:14px;color:#dc1f3a;text-transform:uppercase;letter-spacing:.06em}pre{white-space:pre-wrap;font-family:inherit;margin:0}</style></head><body><h1>")
+    out.push_str(html_escape(title))
+    out.push_str("</h1>")
+    for pg in doc.pages {
+        out.push_str("<article><h2>Page ${pg.index} (${pg.width}&times;${pg.height} pt)</h2><pre>")
+        out.push_str(html_escape(pg.text))
+        out.push_str("</pre></article>")
+    }
+    out.push_str("</body></html>\n")
+    out.to_str() catch { std.Malformed => "<utf8-error>" }
+}
+
+/// Perform literal find-and-replace inside every page's decoded content stream and re-extract text.
+pub fn replace_text_in_doc(mut doc: Document, find_s: str, replace_s: str) -> ReplaceResult {
+    let needle_esc = pdf_escape(find_s)
+    let rep_esc = pdf_escape(replace_s)
+    let total: u64 = 0
+    let pages_mod: u64 = 0
+    let i: u64 = 0
+    while (i < doc.pages.len()) {
+        let pg = doc.pages.get_cloned(i) ?? continue
+        let (next_content, n1) = replace_all(pg.content, needle_esc, rep_esc)
+        let n_used = n1
+        if (n_used == 0u64 && needle_esc != find_s) {
+            let (nc2, n2) = replace_all(pg.content, find_s, rep_esc)
+            next_content = nc2
+            n_used = n2
+        }
+        if (n_used > 0u64) {
+            pg.content = next_content
+            pg.text = extract_text_from_stream(pg.content)
+            doc.pages[i] = pg
+            total += n_used
+            pages_mod += 1u64
+        }
+        i += 1u64
+    }
+    ReplaceResult { replacements: total, pages_modified: pages_mod }
+}
+
+/// True content-stream text redaction: removes matching literal text runs and replaces with `[REDACTED]` or block mask.
+pub fn redact_text_in_doc(mut doc: Document, secret: str, replacement: str) -> ReplaceResult {
+    let mask = if (replacement.is_empty()) { "[REDACTED]" } else { replacement.clone() }
+    replace_text_in_doc(mut doc, secret, mask)
+}

@@ -1,0 +1,475 @@
+namespace bloodpdf
+
+priv fn out_line(s: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$s\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodpdf: failed to write stdout")
+            return false
+        }
+    }
+    true
+}
+
+priv fn live_hash_key() -> std.crypto.SipKey needs { std.sys.Random, std.sys.Stdio } {
+    std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("bloodpdf: OS random unavailable, using fallback SipHash key")
+            pdf.default_hash_key()
+        }
+    }
+}
+
+priv fn flag_value(args: Vec<str>, short_f: str, long_f: str) -> Option<str> {
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args.get_cloned(i) ?? ""
+        if ((a == short_f || a == long_f) && i + 1u64 < args.len()) {
+            return args.get_cloned(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args { if (a == flag) { return true } }
+    false
+}
+
+priv fn sandbox_from_args(args: Vec<str>) -> store.SandboxPolicy {
+    store.SandboxPolicy {
+        read_root: flag_value(args, "--read-root", "--read-root") ?? "",
+        write_root: flag_value(args, "--write-root", "--write-root") ?? "",
+        read_only: has_flag(args, "--read-only"),
+    }
+}
+
+priv fn help_text() -> str {
+    """
+    bloodpdf 0.1.0 — Offline pure Blood PDF engine, CLI, Studio UI & sandboxed MCP server
+
+    USAGE:
+      bloodpdf inspect|info <file.pdf> [--json]
+      bloodpdf text <file.pdf> [--no-markers]
+      bloodpdf search <file.pdf> <query> [--json]
+      bloodpdf hash <file.pdf>
+      bloodpdf create -o <out.pdf> [--text STR | --input <file.txt>] [--title T] [--author A] [--size a4|letter|legal|a5|slide] [--watermark W] [--header H] [--no-compress]
+      bloodpdf from-md <in.md> -o <out.pdf> [--title T] [--author A] [--size a4|letter|legal|a5|slide] [--watermark W] [--no-compress]
+      bloodpdf merge <a.pdf> <b.pdf> [more.pdf...] -o <out.pdf>
+      bloodpdf split|extract|reorder <in.pdf> --pages <1,3-5> -o <out.pdf>
+      bloodpdf delete <in.pdf> --pages <2,4> -o <out.pdf>
+      bloodpdf rotate <in.pdf> [--pages <1-3>] --degrees <90|180|270> -o <out.pdf>
+      bloodpdf blank <in.pdf> [--size a4|letter] -o <out.pdf>
+      bloodpdf meta <in.pdf> [--title T] [--author A] [--subject S] [--keywords K] -o <out.pdf>
+      bloodpdf strip-meta <in.pdf> -o <out.pdf>
+      bloodpdf watermark <in.pdf> --text <STR> -o <out.pdf>
+      bloodpdf stamp <in.pdf> [--header H] [--footer-numbers] -o <out.pdf>
+      bloodpdf annotate <in.pdf> --page N --note <STR> [--author A] -o <out.pdf>
+      bloodpdf replace <in.pdf> --find <OLD> --with <NEW> -o <out.pdf> [--json]
+      bloodpdf redact <in.pdf> --secret <STR> [--with <MASK>] -o <out.pdf> [--json]
+      bloodpdf compress <in.pdf> -o <out.pdf> [--json]
+      bloodpdf to-md <in.pdf> [-o <out.md>]
+      bloodpdf to-html <in.pdf> [-o <out.html>]
+      bloodpdf serve [--port 8790] [--read-root DIR] [--write-root DIR] [--read-only]
+      bloodpdf mcp [--read-root DIR] [--write-root DIR] [--read-only]
+      bloodpdf version
+      bloodpdf help
+    """
+}
+
+priv fn run_mcp_loop(policy: store.SandboxPolicy, hkey: std.crypto.SipKey) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(.{})
+    while (true) {
+        let next = reader.next_line() catch {
+            std.sys.IoError { .. } => break
+            std.Malformed { .. } => continue
+            std.io.TooLong { .. } => continue
+        }
+        match next {
+            .Some(line) => {
+                match server.handle_mcp_line(line, policy, hkey) {
+                    .Some(reply_j) => {
+                        if (!out_line(reply_j)) { return 1u8 }
+                    }
+                    .None => ()
+                }
+            }
+            .None => break
+        }
+    }
+    0u8
+}
+
+priv fn collect_positional_before_flags(args: Vec<str>, start_idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start_idx
+    while (i < args.len()) {
+        let a = args.get_cloned(i) ?? ""
+        if (a == "-o" || a == "--output" || a == "--pages" || a == "--degrees" || a == "--text" || a == "--input" || a == "--title" || a == "--author" || a == "--subject" || a == "--keywords" || a == "--size" || a == "--watermark" || a == "--header" || a == "--find" || a == "--with" || a == "--secret" || a == "--note" || a == "--page" || a == "--port" || a == "--read-root" || a == "--write-root") {
+            i += 2u64
+            continue
+        }
+        if (a.starts_with("-")) {
+            i += 1u64
+            continue
+        }
+        out.push(a)
+        i += 1u64
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Random } {
+    let args = std.os.args()
+    if (args.is_empty()) {
+        let _ = out_line(help_text())
+        return 0u8
+    }
+    let cmd = args.get_cloned(0) ?? "help"
+    let as_json = has_flag(args, "--json")
+
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+        let _ = out_line(help_text())
+        return 0u8
+    }
+    if (cmd == "version" || cmd == "--version" || cmd == "-V") {
+        let _ = out_line("bloodpdf 0.1.0 (pure Blood 0.0.25, zero third-party deps)")
+        return 0u8
+    }
+
+    let hkey = live_hash_key()
+    let open_pol = store.SandboxPolicy {}
+
+    if (cmd == "mcp") {
+        return run_mcp_loop(sandbox_from_args(args), hkey)
+    }
+
+    if (cmd == "serve") {
+        let port: u16 = match flag_value(args, "-p", "--port") {
+            .Some(ps) => {
+                let pu = pdf.parse_u64_opt(ps) ?? 8790u64
+                if (pu > 0u64 && pu <= 65535u64) { pu.to_u16() } else { 8790u16 }
+            }
+            .None => 8790u16
+        }
+        server.serve_api(sandbox_from_args(args), port, hkey) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodpdf: server failed on 127.0.0.1:$port")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+
+    let out_path = flag_value(args, "-o", "--output") ?? ""
+    let no_comp = has_flag(args, "--no-compress")
+
+    if (cmd == "create" || cmd == "from-md") {
+        if (out_path.is_empty()) {
+            std.sys.Stdio.eprintln("bloodpdf $cmd: -o <out.pdf> is required")
+            return 2u8
+        }
+        let is_md = cmd == "from-md" || has_flag(args, "--markdown")
+        let body_text = ""
+        if (cmd == "from-md") {
+            let src_md = args.get_cloned(1) ?? ""
+            body_text = match store.read_text(src_md, open_pol) {
+                .Ok(t) => t
+                .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+            }
+        } else {
+            match flag_value(args, "--input", "--input") {
+                .Some(in_f) => {
+                    body_text = match store.read_text(in_f, open_pol) {
+                        .Ok(t) => t
+                        .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+                    }
+                }
+                .None => { body_text = flag_value(args, "--text", "--text") ?? "" }
+            }
+        }
+        let opts = pdf.CreateOptions {
+            page_size: flag_value(args, "--size", "--size") ?? "letter",
+            title: flag_value(args, "--title", "--title") ?? "",
+            author: flag_value(args, "--author", "--author") ?? "",
+            subject: flag_value(args, "--subject", "--subject") ?? "",
+            watermark: flag_value(args, "--watermark", "--watermark") ?? "",
+            header: flag_value(args, "--header", "--header") ?? "",
+            footer_numbers: !has_flag(args, "--no-page-numbers"),
+            compress: !no_comp,
+        }
+        let doc = pdf.create_document_from_text(body_text, opts, is_md)
+        let bytes = pdf.write_pdf(doc, opts.compress)
+        match store.save_pdf_bytes(out_path, bytes, open_pol) {
+            .Ok(n) => {
+                if (as_json) { let _ = out_line("{\"output\":${pdf.json_quote(out_path)},\"bytes\":$n,\"pages\":${doc.pages.len()}}") }
+                else { let _ = out_line("Created $out_path (${doc.pages.len()} page(s), $n bytes)") }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "merge") {
+        if (out_path.is_empty()) {
+            std.sys.Stdio.eprintln("bloodpdf merge: -o <out.pdf> is required")
+            return 2u8
+        }
+        let inputs = collect_positional_before_flags(args, 1u64)
+        if (inputs.len() < 2u64) {
+            std.sys.Stdio.eprintln("bloodpdf merge: provide at least 2 input PDF files")
+            return 2u8
+        }
+        let docs: Vec<pdf.Document> = []
+        for p in inputs {
+            match store.load_pdf(p, open_pol, hkey) {
+                .Ok(d) => docs.push(d)
+                .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+            }
+        }
+        let merged = pdf.merge_documents(docs)
+        let bytes = pdf.write_pdf(merged, !no_comp)
+        match store.save_pdf_bytes(out_path, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Merged ${inputs.len()} PDFs -> $out_path (${merged.pages.len()} pages, $n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    let in_path = args.get_cloned(1) ?? ""
+    if (in_path.is_empty()) {
+        std.sys.Stdio.eprintln("bloodpdf $cmd: missing input PDF path (try: bloodpdf help)")
+        return 2u8
+    }
+
+    if (cmd == "hash") {
+        match store.hash_file(in_path, open_pol) {
+            .Ok(h) => {
+                if (as_json) { let _ = out_line("{\"path\":${pdf.json_quote(in_path)},\"sha256\":${pdf.json_quote(h)}}") }
+                else { let _ = out_line("$h  $in_path") }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    let doc = match store.load_pdf(in_path, open_pol, hkey) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+    }
+
+    if (cmd == "inspect" || cmd == "info") {
+        let rep = pdf.inspect_document(doc)
+        if (as_json) {
+            let _ = out_line(std.json.encode_pretty(rep))
+        } else {
+            let _ = out_line("File:      $in_path")
+            let _ = out_line("Version:   PDF ${rep.version}")
+            let _ = out_line("Pages:     ${rep.pages}")
+            let _ = out_line("Bytes:     ${rep.raw_bytes}")
+            let _ = out_line("Objects:   ${rep.object_count} (${rep.stream_count} streams, ${rep.font_count} fonts, ${rep.image_count} images)")
+            let _ = out_line("Words:     ${rep.word_count} (${rep.char_count} chars)")
+            let _ = out_line("Encrypted: ${rep.encrypted}")
+            if (!rep.metadata.title.is_empty()) { let _ = out_line("Title:     ${rep.metadata.title}") }
+            if (!rep.metadata.author.is_empty()) { let _ = out_line("Author:    ${rep.metadata.author}") }
+        }
+        return 0u8
+    }
+
+    if (cmd == "text") {
+        let _ = out_line(pdf.extract_all_text(doc, !has_flag(args, "--no-markers")))
+        return 0u8
+    }
+
+    if (cmd == "search") {
+        let q = args.get_cloned(2) ?? ""
+        let hits = pdf.search_document(doc, q)
+        if (as_json) {
+            let _ = out_line(std.json.encode(hits))
+        } else if (hits.is_empty()) {
+            let _ = out_line("No matches for '$q'")
+        } else {
+            for h in hits {
+                let _ = out_line("Page ${h.page} (${h.occurrences}x): ${h.snippet}")
+            }
+        }
+        return 0u8
+    }
+
+    if (cmd == "to-md") {
+        let md = pdf.to_markdown(doc)
+        if (!out_path.is_empty()) {
+            match store.save_text(out_path, md, open_pol) {
+                .Ok(n) => { let _ = out_line("Exported Markdown -> $out_path ($n bytes)"); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+            }
+        }
+        let _ = out_line(md)
+        return 0u8
+    }
+
+    if (cmd == "to-html") {
+        let html = pdf.to_html(doc)
+        if (!out_path.is_empty()) {
+            match store.save_text(out_path, html, open_pol) {
+                .Ok(n) => { let _ = out_line("Exported HTML -> $out_path ($n bytes)"); return 0u8 }
+                .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+            }
+        }
+        let _ = out_line(html)
+        return 0u8
+    }
+
+    let target = if (out_path.is_empty()) { in_path.clone() } else { out_path.clone() }
+
+    if (cmd == "split" || cmd == "extract" || cmd == "reorder") {
+        let spec = flag_value(args, "--pages", "--pages") ?? "1"
+        let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 2u8 } }
+        let ndoc = match pdf.select_pages(doc, nums) { .Ok(d) => d, .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 2u8 } }
+        let bytes = pdf.write_pdf(ndoc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Saved ${ndoc.pages.len()} page(s) -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "delete") {
+        let spec = flag_value(args, "--pages", "--pages") ?? ""
+        let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 2u8 } }
+        let ndoc = match pdf.delete_pages(doc, nums) { .Ok(d) => d, .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 2u8 } }
+        let bytes = pdf.write_pdf(ndoc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Saved ${ndoc.pages.len()} remaining page(s) -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "rotate") {
+        let spec = flag_value(args, "--pages", "--pages") ?? "1-${doc.pages.len()}"
+        let deg = pdf.parse_i64_trunc(flag_value(args, "--degrees", "--degrees") ?? "90") ?? 90i64
+        let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 2u8 } }
+        pdf.rotate_pages(mut doc, nums, deg)
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Rotated page(s) $spec by ${deg}deg -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "blank") {
+        pdf.append_blank_page(mut doc, flag_value(args, "--size", "--size") ?? "letter")
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Appended blank page -> $target (${doc.pages.len()} pages, $n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "meta") {
+        match flag_value(args, "--title", "--title") { .Some(v) => { doc.metadata.title = v }, .None => () }
+        match flag_value(args, "--author", "--author") { .Some(v) => { doc.metadata.author = v }, .None => () }
+        match flag_value(args, "--subject", "--subject") { .Some(v) => { doc.metadata.subject = v }, .None => () }
+        match flag_value(args, "--keywords", "--keywords") { .Some(v) => { doc.metadata.keywords = v }, .None => () }
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Updated metadata -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "strip-meta") {
+        pdf.strip_metadata(mut doc)
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Stripped metadata -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "watermark") {
+        let w = flag_value(args, "--text", "--text") ?? "CONFIDENTIAL"
+        pdf.apply_watermark(mut doc, w)
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Applied watermark -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "stamp") {
+        let hdr = flag_value(args, "--header", "--header") ?? ""
+        pdf.apply_header_footer(mut doc, hdr, has_flag(args, "--footer-numbers"))
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Stamped header/footer -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "annotate") {
+        let pn = pdf.parse_u64_opt(flag_value(args, "--page", "--page") ?? "1") ?? 1u64
+        let note = flag_value(args, "--note", "--note") ?? ""
+        let auth = flag_value(args, "--author", "--author") ?? "BloodPDF"
+        if (note.is_empty()) {
+            std.sys.Stdio.eprintln("bloodpdf annotate: --note is required")
+            return 2u8
+        }
+        doc.annotations.push(pdf.Annotation { page: pn, author: auth, contents: note })
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => { let _ = out_line("Added annotation on page $pn -> $target ($n bytes)"); return 0u8 }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "replace") {
+        let f_s = flag_value(args, "--find", "--find") ?? ""
+        let w_s = flag_value(args, "--with", "--with") ?? ""
+        let rr = pdf.replace_text_in_doc(mut doc, f_s, w_s)
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => {
+                if (as_json) { let _ = out_line(std.json.encode(rr)) }
+                else { let _ = out_line("Replaced ${rr.replacements} match(es) across ${rr.pages_modified} page(s) -> $target ($n bytes)") }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "redact") {
+        let secret = flag_value(args, "--secret", "--secret") ?? ""
+        let mask = flag_value(args, "--with", "--with") ?? "[REDACTED]"
+        let rr = pdf.redact_text_in_doc(mut doc, secret, mask)
+        let bytes = pdf.write_pdf(doc, !no_comp)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => {
+                if (as_json) { let _ = out_line(std.json.encode(rr)) }
+                else { let _ = out_line("Redacted ${rr.replacements} match(es) across ${rr.pages_modified} page(s) -> $target ($n bytes)") }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    if (cmd == "compress") {
+        let in_b = doc.raw_bytes
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(target, bytes, open_pol) {
+            .Ok(n) => {
+                let stats = pdf.CompressStats {
+                    input_bytes: in_b,
+                    output_bytes: n,
+                    saved_bytes: in_b.to_i64() - n.to_i64(),
+                    pages: doc.pages.len(),
+                }
+                if (as_json) { let _ = out_line(std.json.encode(stats)) }
+                else { let _ = out_line("Compressed $in_path -> $target ($in_b -> $n bytes, saved ${stats.saved_bytes})") }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpdf: $e"); return 1u8 }
+        }
+    }
+
+    std.sys.Stdio.eprintln("unknown command: $cmd (try: bloodpdf help)")
+    2u8
+}

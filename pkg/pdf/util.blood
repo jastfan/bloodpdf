@@ -1,0 +1,387 @@
+namespace pdf
+
+/// Fixed fallback SipHash key used for pure internal maps when OS randomness isn't passed.
+pub fn default_hash_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x50u8, 0x44u8, 0x46u8,
+        0x30u8, 0x31u8, 0x30u8, 0x63u8, 0x6fu8, 0x72u8, 0x65u8, 0x21u8,
+    ])
+}
+
+/// Lowercase ASCII characters.
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 65u8 && b <= 90u8) { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Parse an unsigned integer safely without trapping.
+pub fn parse_u64_opt(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if (s.is_empty()) { return .None }
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// Parse a signed integer safely without trapping (truncates decimals like `612.0` → `612`).
+pub fn parse_i64_trunc(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if (s.is_empty()) { return .None }
+    let neg = false
+    let start: u64 = 0
+    if (s.starts_with("-")) { neg = true; start = 1 }
+    else if (s.starts_with("+")) { start = 1 }
+    let end = start
+    while (end < s.len() && s.byte(end) >= 48u8 && s.byte(end) <= 57u8) { end += 1 }
+    if (end == start) { return .None }
+    let mag = parse_u64_opt(s[start..end].clone()) ?? return .None
+    if (mag > 9223372036854775807u64) { return .None }
+    let v = mag.to_i64()
+    if (neg) { .Some(0i64 - v) } else { .Some(v) }
+}
+
+/// Convert raw Latin-1 / PDFDocEncoding bytes into a UTF-8 `str` losslessly for ASCII and safe fallback for high bytes.
+pub fn bytes_to_latin_str(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < data.len()) {
+        let b = data[i]
+        if (b < 128u8) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xc0u8 | (b >> 6))
+            out.push_byte(0x80u8 | (b & 0x3fu8))
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => "<pdf-utf8-error>" }
+}
+
+/// Convert raw UTF-8 `str` to an owned `Vec<u8>`.
+pub fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < s.len()) {
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// Escape text for inclusion inside a PDF literal string `(...)`.
+pub fn pdf_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 92u8) { out.push_str("\\\\") }
+        else if (b == 40u8) { out.push_str("\\(") }
+        else if (b == 41u8) { out.push_str("\\)") }
+        else if (b == 13u8) { out.push_str("\\r") }
+        else if (b == 10u8) { out.push_str("\\n") }
+        else if (b == 9u8) { out.push_str("\\t") }
+        else if (b >= 32u8 && b <= 126u8) { out.push_byte(b) }
+        else { out.push_byte(63u8) }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => "<pdf-utf8-error>" }
+}
+
+/// Decode a PDF literal string body (without outer parentheses) handling escapes and octal `\ddd`.
+pub fn pdf_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 92u8 && i + 1 < s.len()) {
+            let nb = s.byte(i + 1)
+            if (nb == 110u8) { out.push_byte(10u8); i += 2 }
+            else if (nb == 114u8) { out.push_byte(13u8); i += 2 }
+            else if (nb == 116u8) { out.push_byte(9u8); i += 2 }
+            else if (nb == 98u8) { out.push_byte(8u8); i += 2 }
+            else if (nb == 102u8) { out.push_byte(12u8); i += 2 }
+            else if (nb == 10u8) { i += 2 }
+            else if (nb == 13u8) {
+                i += 2
+                if (i < s.len() && s.byte(i) == 10u8) { i += 1 }
+            } else if (nb >= 48u8 && nb <= 55u8) {
+                let val: u64 = (nb - 48u8).to_u64()
+                let k: u64 = 1
+                while (k < 3 && i + 1 + k < s.len()) {
+                    let db = s.byte(i + 1 + k)
+                    if (db >= 48u8 && db <= 55u8) {
+                        val = (val * 8u64) + (db - 48u8).to_u64()
+                        k += 1
+                    } else { break }
+                }
+                let bv = (val & 0xffu64).to_u8()
+                if (bv < 128u8) { out.push_byte(bv) } else { out.push_byte(63u8) }
+                i += 1 + k
+            } else {
+                out.push_byte(nb)
+                i += 2
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if (b >= 48u8 && b <= 57u8) { .Some(b - 48u8) }
+    else if (b >= 65u8 && b <= 70u8) { .Some((b - 65u8) + 10u8) }
+    else if (b >= 97u8 && b <= 102u8) { .Some((b - 97u8) + 10u8) }
+    else { .None }
+}
+
+/// Decode a PDF hex string body (without outer `< >`), supporting UTF-16BE BOM (`FEFF`).
+pub fn decode_pdf_hex(hex_in: str) -> str {
+    let raw: Vec<u8> = []
+    let hi_opt: Option<u8> = .None
+    let i: u64 = 0
+    while (i < hex_in.len()) {
+        match hex_digit_val(hex_in.byte(i)) {
+            .Some(v) => {
+                match hi_opt {
+                    .None => { hi_opt = .Some(v) }
+                    .Some(h) => {
+                        raw.push((h << 4) | v)
+                        hi_opt = .None
+                    }
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    match hi_opt {
+        .Some(h) => raw.push(h << 4)
+        .None => ()
+    }
+    if (raw.len() >= 2 && raw[0] == 0xfeu8 && raw[1] == 0xffu8) {
+        let out = std.bytes.Bytes.new()
+        let j: u64 = 2
+        while (j + 1 < raw.len()) {
+            let cp = (raw[j].to_u32() << 8) | raw[j + 1].to_u32()
+            let _ = out.push_scalar(cp)
+            j += 2
+        }
+        return out.to_str() catch { std.Malformed => bytes_to_latin_str(raw.view_of()) }
+    }
+    bytes_to_latin_str(raw.view_of())
+}
+
+/// Compute lowercase SHA-256 hex digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let dig: Vec<u8> = []
+    let k: u64 = 0
+    while (k < 32u64) { dig.push(0u8); k += 1 }
+    std.crypto.sha256_into(data, mut dig.view_of_mut())
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < 32u64) {
+        let b = dig[i]
+        out.push_byte(hex_chars.byte(((b >> 4) & 0x0fu8).to_u64()))
+        out.push_byte(hex_chars.byte((b & 0x0fu8).to_u64()))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => "0000000000000000" }
+}
+
+/// Escape text safely for HTML output.
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 38u8) { out.push_str("&amp;") }
+        else if (b == 60u8) { out.push_str("&lt;") }
+        else if (b == 62u8) { out.push_str("&gt;") }
+        else if (b == 34u8) { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Quote a string safely for JSON output.
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 34u8) { out.push_str("\\\"") }
+        else if (b == 92u8) { out.push_str("\\\\") }
+        else if (b == 10u8) { out.push_str("\\n") }
+        else if (b == 13u8) { out.push_str("\\r") }
+        else if (b == 9u8) { out.push_str("\\t") }
+        else if (b < 32u8) { out.push_byte(32u8) }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { std.Malformed => "\"\"" }
+}
+
+/// Extract a string value from a JSON object string.
+pub fn json_field_str(json: str, key: str) -> Option<str> {
+    let pat = "\"$key\""
+    let from: u64 = 0
+    while (from < json.len()) {
+        let tail = json[from..json.len()].clone()
+        let rel = tail.find(pat) catch { std.NotFound => return .None }
+        let p = from + rel
+        let i = p + pat.len()
+        while (i < json.len() && is_ws_byte(json.byte(i))) { i += 1 }
+        if (i < json.len() && json.byte(i) == 58u8) {
+            i += 1
+            while (i < json.len() && is_ws_byte(json.byte(i))) { i += 1 }
+            if (i >= json.len() || json.byte(i) != 34u8) { return .None }
+            i += 1
+            let out = std.bytes.Bytes.new()
+            while (i < json.len()) {
+                let b = json.byte(i)
+                if (b == 92u8 && i + 1 < json.len()) {
+                    let nb = json.byte(i + 1)
+                    if (nb == 110u8) { out.push_byte(10u8) }
+                    else if (nb == 114u8) { out.push_byte(13u8) }
+                    else if (nb == 116u8) { out.push_byte(9u8) }
+                    else { out.push_byte(nb) }
+                    i += 2
+                } else if (b == 34u8) {
+                    return .Some(out.to_str() catch { std.Malformed => return .None })
+                } else {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+            return .None
+        }
+        from = p + pat.len()
+    }
+    .None
+}
+
+/// Extract an unsigned integer field from a JSON object string.
+pub fn json_field_u64(json: str, key: str) -> Option<u64> {
+    let pat = "\"$key\""
+    let p = json.find(pat) catch { std.NotFound => return .None }
+    let i = p + pat.len()
+    while (i < json.len() && is_ws_byte(json.byte(i))) { i += 1 }
+    if (i >= json.len() || json.byte(i) != 58u8) { return .None }
+    i += 1
+    while (i < json.len() && is_ws_byte(json.byte(i))) { i += 1 }
+    let start = i
+    while (i < json.len() && json.byte(i) >= 48u8 && json.byte(i) <= 57u8) { i += 1 }
+    if (i == start) { return .None }
+    parse_u64_opt(json[start..i].clone())
+}
+
+/// Extract a boolean field from a JSON object string.
+pub fn json_field_bool(json: str, key: str) -> Option<bool> {
+    let pat = "\"$key\""
+    let p = json.find(pat) catch { std.NotFound => return .None }
+    let i = p + pat.len()
+    while (i < json.len() && is_ws_byte(json.byte(i))) { i += 1 }
+    if (i >= json.len() || json.byte(i) != 58u8) { return .None }
+    i += 1
+    while (i < json.len() && is_ws_byte(json.byte(i))) { i += 1 }
+    let tail = json[i..json.len()].clone()
+    if (tail.starts_with("true")) { .Some(true) }
+    else if (tail.starts_with("false")) { .Some(false) }
+    else { .None }
+}
+
+pub fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Replace all literal occurrences of `needle` with `rep` in `hay`.
+pub fn replace_all(hay: str, needle: str, rep: str) -> (str, u64) {
+    if (needle.is_empty()) { return (hay.clone(), 0u64) }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let from: u64 = 0
+    while (from <= hay.len()) {
+        let tail = hay[from..hay.len()].clone()
+        let rel = tail.find(needle) catch {
+            std.NotFound => {
+                out.push_str(tail)
+                break
+            }
+        }
+        out.push_str(tail[0..rel].clone())
+        out.push_str(rep)
+        count += 1
+        from = from + rel + needle.len()
+    }
+    (out.to_str() catch { std.Malformed => hay.clone() }, count)
+}
+
+/// Parse page specification like `"1,3-5,7"` into deduplicated 1-based page numbers within `1..=max_pages`.
+pub fn parse_page_spec(spec: str, max_pages: u64) -> Result<Vec<u64>, str> {
+    let out: Vec<u64> = []
+    let s = spec.trim()
+    if (s.is_empty()) {
+        return .Err("page range is empty")
+    }
+    let parts = s.split(",")
+    for raw in parts {
+        let p = raw.trim()
+        if (p.is_empty()) { continue }
+        let dash = p.find("-") catch { std.NotFound => p.len() }
+        if (dash < p.len()) {
+            let a = parse_u64_opt(p[0..dash].clone()) ?? return .Err("invalid range start in '$p'")
+            let b = parse_u64_opt(p[(dash + 1)..p.len()].clone()) ?? return .Err("invalid range end in '$p'")
+            if (a == 0 || b == 0 || a > max_pages || b > max_pages) {
+                return .Err("page range '$p' out of bounds (1..$max_pages)")
+            }
+            if (a <= b) {
+                let cur = a
+                while (cur <= b) {
+                    out.push(cur)
+                    cur += 1
+                }
+            } else {
+                let cur = a
+                while (cur >= b) {
+                    out.push(cur)
+                    if (cur == 0) { break }
+                    cur -= 1
+                }
+            }
+        } else {
+            let n = parse_u64_opt(p) ?? return .Err("invalid page number '$p'")
+            if (n == 0 || n > max_pages) {
+                return .Err("page $n out of bounds (1..$max_pages)")
+            }
+            out.push(n)
+        }
+    }
+    if (out.is_empty()) {
+        return .Err("no valid pages selected")
+    }
+    .Ok(out)
+}
+
+/// Resolve named page preset (`letter`, `a4`, `legal`, `a5`, `slide`) to `(width_pt, height_pt)`.
+pub fn page_dimensions(preset: str) -> (i64, i64) {
+    let p = lower_ascii(preset.trim())
+    if (p == "a4") { (595i64, 842i64) }
+    else if (p == "legal") { (612i64, 1008i64) }
+    else if (p == "a5") { (420i64, 595i64) }
+    else if (p == "slide" || p == "16:9") { (960i64, 540i64) }
+    else { (612i64, 792i64) }
+}

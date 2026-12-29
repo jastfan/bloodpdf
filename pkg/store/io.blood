@@ -1,0 +1,96 @@
+namespace store
+
+/// Extract parent directory of `path`.
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while (i > 0u64) {
+        let idx = i - 1u64
+        let b = path.byte(idx)
+        if (b == 47u8 || b == 92u8) {
+            if (idx == 0u64) { return "/" }
+            return path[0..idx].clone()
+        }
+        i -= 1u64
+    }
+    "."
+}
+
+/// Read raw bytes of a file respecting `policy`.
+pub fn read_pdf_bytes(path: str, policy: SandboxPolicy) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let ok_path = match check_read(policy, path) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let data = std.sys.Fs.read(ok_path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read file '$ok_path'")
+    }
+    .Ok(data)
+}
+
+/// Load and parse a PDF document from disk respecting `policy`.
+pub fn load_pdf(path: str, policy: SandboxPolicy, hash_key: std.crypto.SipKey) -> Result<pdf.Document, str> needs { std.sys.Fs } {
+    let bytes = match read_pdf_bytes(path, policy) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    pdf.parse_pdf(bytes.view_of(), hash_key)
+}
+
+/// Write binary PDF bytes to disk respecting `policy`, creating parent dirs if needed.
+pub fn save_pdf_bytes(path: str, bytes: Vec<u8>, policy: SandboxPolicy) -> Result<u64, str> needs { std.sys.Fs } {
+    let ok_path = match check_write(policy, path) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let dir = parent_dir(ok_path)
+    if (!dir.is_empty() && dir != ".") {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => return .Err("failed to create directory '$dir'")
+        }
+    }
+    let n = bytes.len()
+    std.sys.Fs.write(ok_path, bytes) catch {
+        std.sys.IoError { .. } => return .Err("failed to write '$ok_path'")
+    }
+    .Ok(n)
+}
+
+/// Write UTF-8 text (Markdown, HTML, TXT, JSON) to disk respecting `policy`.
+pub fn save_text(path: str, text: str, policy: SandboxPolicy) -> Result<u64, str> needs { std.sys.Fs } {
+    let ok_path = match check_write(policy, path) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let dir = parent_dir(ok_path)
+    if (!dir.is_empty() && dir != ".") {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => return .Err("failed to create directory '$dir'")
+        }
+    }
+    std.sys.write_text(ok_path, text) catch {
+        std.sys.IoError { .. } => return .Err("failed to write text file '$ok_path'")
+    }
+    .Ok(text.len())
+}
+
+/// Read UTF-8 text file respecting `policy`.
+pub fn read_text(path: str, policy: SandboxPolicy) -> Result<str, str> needs { std.sys.Fs } {
+    let ok_path = match check_read(policy, path) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let s = std.sys.Fs.read_text(ok_path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read text file '$ok_path'")
+        std.Malformed { .. } => return .Err("invalid UTF-8 in '$ok_path'")
+    }
+    .Ok(s)
+}
+
+/// Compute SHA-256 hex digest of a file on disk respecting `policy`.
+pub fn hash_file(path: str, policy: SandboxPolicy) -> Result<str, str> needs { std.sys.Fs } {
+    let data = match read_pdf_bytes(path, policy) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    .Ok(pdf.sha256_hex(data.view_of()))
+}

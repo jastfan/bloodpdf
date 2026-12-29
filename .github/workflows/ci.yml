@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check-and-test:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+
+      - name: Install Blood 0.0.25 (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood 0.0.25 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1' -OutFile "$env:TEMP\install-blood.ps1"
+          pwsh -File "$env:TEMP\install-blood.ps1" -Version 0.0.25
+          echo "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - name: Verify toolchain
+        run: blood --version
+
+      - name: Check, lint & test workspace
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build & size check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          blood build bloodpdf.main -o bloodpdf
+          bytes=$(wc -c < bloodpdf)
+          echo "bloodpdf binary: ${bytes} bytes"
+          test "$bytes" -le 2097152
+
+      - name: Build & size check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          blood build bloodpdf.main -o bloodpdf.exe
+          pwsh -File scripts/check_size.ps1 -Binary bloodpdf.exe -MaxMB 2.0
+
+  macos-manual:
+    name: Build & Test (macOS manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.25 (macOS)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test & build (macOS)
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood build bloodpdf.main -o bloodpdf

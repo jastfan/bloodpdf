@@ -1,0 +1,9 @@
+{
+  "name": "bloodpdf",
+  "version": "0.1.0",
+  "description": "Free, offline PDF editor, 24-command CLI, Studio UI, and 20-tool sandboxed MCP server built in pure Blood 0.0.25 with zero third-party dependencies.",
+  "license": "MIT",
+  "repository": "https://github.com/jastfan/bloodpdf",
+  "toolchain": "blood 0.0.25",
+  "dependencies": []
+}

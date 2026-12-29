@@ -1,0 +1,23 @@
+name: Hygiene Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject stray dbg() calls or committed .exe files
+        run: |
+          if find . -name '*.exe' -not -path './.git/*' | grep -q .; then
+            echo "ERROR: committed .exe binary detected"
+            exit 1
+          fi
+          if grep -rn '\bdbg(' apps pkg; then
+            echo "ERROR: dbg() left in source"
+            exit 1
+          fi
+          echo "ok: clean source tree"

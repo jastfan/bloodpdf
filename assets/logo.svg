@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14 -14 1476 282" fill="#dc1f3a" role="img" aria-label="BloodPDF">
+  <title>BloodPDF</title>
+  <defs>
+    <filter id="ink" x="-3%" y="-6%" width="106%" height="112%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.0042 0.006" numOctaves="2" seed="31" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="8" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#ink)">
+    <path d="M84 18 Q94 0 104 18 L156 106 A76 76 0 1 1 32 106 Z"/>
+    <g transform="translate(208, 22)" fill-rule="evenodd">
+      <!-- B -->
+      <path d="M0 0 H88 Q124 0 124 44 V60 Q124 88 96 98 Q128 108 128 144 V162 Q128 212 88 212 H0 Z M44 38 V82 H68 Q80 82 80 60 Q80 38 68 38 Z M44 120 V174 H72 Q84 174 84 147 Q84 120 72 120 Z"/>
+      <!-- L -->
+      <path d="M152 0 H198 V170 H262 V212 H152 Z"/>
+      <!-- O -->
+      <path d="M340 -4 Q408 -4 408 66 V146 Q408 216 340 216 Q272 216 272 146 V66 Q272 -4 340 -4 Z M340 38 Q318 38 318 68 V144 Q318 174 340 174 Q362 174 362 144 V68 Q362 38 340 38 Z"/>
+      <!-- O -->
+      <path d="M494 -4 Q562 -4 562 66 V146 Q562 216 494 216 Q426 216 426 146 V66 Q426 -4 494 -4 Z M494 38 Q472 38 472 68 V144 Q472 174 494 174 Q516 174 516 144 V68 Q516 38 494 38 Z"/>
+      <!-- D -->
+      <path d="M586 0 H664 Q724 0 724 68 V144 Q724 212 664 212 H586 Z M632 40 V172 H658 Q678 172 678 140 V72 Q678 40 658 40 Z"/>
+      <!-- P -->
+      <path d="M758 0 H846 Q890 0 890 56 V76 Q890 132 846 132 H804 V212 H758 Z M804 40 V92 H830 Q844 92 844 66 Q844 40 830 40 Z"/>
+      <!-- D -->
+      <path d="M914 0 H992 Q1052 0 1052 68 V144 Q1052 212 992 212 H914 Z M960 40 V172 H986 Q1006 172 1006 140 V72 Q1006 40 986 40 Z"/>
+      <!-- F -->
+      <path d="M1082 0 H1196 V42 H1128 V90 H1184 V132 H1128 V212 H1082 Z"/>
+    </g>
+  </g>
+</svg>

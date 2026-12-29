@@ -1,0 +1,126 @@
+namespace pdf
+
+test "sha256 matches official NIST abc vector" {
+    let h = sha256_hex(str_to_vec("abc").view_of())
+    assert h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "create parse roundtrip with FlateDecode compression" {
+    let opts = CreateOptions {
+        page_size: "a4",
+        title: "Quarterly Report",
+        author: "Alice",
+        watermark: "DRAFT",
+        compress: true,
+    }
+    let doc = create_document_from_text("# Executive Summary\n\nRevenue reached 42 million dollars.\nConfidential token: SECRET-9988.", opts, true)
+    let bytes = write_pdf(doc, true)
+    let parsed = match parse_pdf(bytes.view_of(), default_hash_key()) {
+        .Ok(d) => d
+        .Err(_) => { assert false; Document {} }
+    }
+    assert parsed.version == "1.4"
+    assert parsed.pages.len() == 1u64
+    assert parsed.metadata.title == "Quarterly Report"
+    assert parsed.metadata.author == "Alice"
+    let all_t = extract_all_text(parsed, false)
+    assert all_t.contains("Executive Summary")
+    assert all_t.contains("SECRET-9988")
+    let p0 = parsed.pages.get_cloned(0) ?? Page {}
+    assert p0.width == 595i64 && p0.height == 842i64
+}
+
+test "merge split rotate delete and reorder preserve content" {
+    let d1 = create_document_from_text("First document alpha", CreateOptions { title: "D1", compress: false }, false)
+    let d2 = create_document_from_text("Second document beta", CreateOptions { title: "D2", compress: false }, false)
+    let to_merge: Vec<Document> = [d1, d2]
+    let merged = merge_documents(to_merge)
+    assert merged.pages.len() == 2u64
+    let mbytes = write_pdf(merged, false)
+    let mp = match parse_pdf(mbytes.view_of(), default_hash_key()) {
+        .Ok(d) => d
+        .Err(_) => { assert false; Document {} }
+    }
+    assert mp.pages.len() == 2u64
+    let hits = search_document(mp, "beta")
+    assert hits.len() == 1u64
+    assert (hits.get_cloned(0) ?? SearchHit {}).page == 2u64
+
+    let rot_p: Vec<u64> = [2u64]
+    rotate_pages(mut mp, rot_p, 90i64)
+    assert (mp.pages.get_cloned(1) ?? Page {}).rotate == 90i64
+
+    let order_p: Vec<u64> = [2u64, 1u64]
+    let reord = match select_pages(mp, order_p) {
+        .Ok(d) => d
+        .Err(_) => { assert false; Document {} }
+    }
+    assert (reord.pages.get_cloned(0) ?? Page {}).text.contains("beta")
+
+    let drop_p: Vec<u64> = [1u64]
+    let dropped = match delete_pages(reord, drop_p) {
+        .Ok(d) => d
+        .Err(_) => { assert false; Document {} }
+    }
+    assert dropped.pages.len() == 1u64
+    assert (dropped.pages.get_cloned(0) ?? Page {}).text.contains("alpha")
+}
+
+test "true content-stream redaction removes secret from raw bytes and text" {
+    let doc = create_document_from_text("Account SSN: 123-45-6789 end of line.", CreateOptions { compress: false }, false)
+    let rr = redact_text_in_doc(mut doc, "123-45-6789", "[REDACTED]")
+    assert rr.replacements == 1u64
+    assert rr.pages_modified == 1u64
+    let out = write_pdf(doc, false)
+    let raw_str = bytes_to_latin_str(out.view_of())
+    assert !raw_str.contains("123-45-6789")
+    assert raw_str.contains("[REDACTED]")
+}
+
+test "utf16be hex string decoding and page spec parser" {
+    assert decode_pdf_hex("FEFF00480069") == "Hi"
+    let ps = match parse_page_spec("1,3-4", 5u64) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            let empty: Vec<u64> = []
+            empty
+        }
+    }
+    assert ps.len() == 3u64
+    assert (ps.get_cloned(0) ?? 0u64) == 1u64
+    assert (ps.get_cloned(1) ?? 0u64) == 3u64
+    assert (ps.get_cloned(2) ?? 0u64) == 4u64
+}
+
+test "compression shrinks repeated uncompressed content streams" {
+    let big = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < 40u64) {
+        big.push_str("This is a repeatable PDF paragraph line designed to verify FlateDecode compression works properly.\n")
+        i += 1u64
+    }
+    let text = big.to_str() catch { std.Malformed => "fallback" }
+    let d_raw = create_document_from_text(text, CreateOptions { compress: false }, false)
+    let raw_b = write_pdf(d_raw, false)
+    let cmp_b = write_pdf(d_raw, true)
+    assert cmp_b.len() < raw_b.len()
+    let reparsed = match parse_pdf(cmp_b.view_of(), default_hash_key()) {
+        .Ok(d) => d
+        .Err(_) => { assert false; Document {} }
+    }
+    assert reparsed.pages.len() == d_raw.pages.len()
+    assert extract_all_text(reparsed, false).contains("FlateDecode compression")
+}
+
+test "markdown and html exports escape properly and strip metadata clears fields" {
+    let doc = create_document_from_text("Line <one> & two", CreateOptions { title: "Demo & <Title>", author: "Bob" }, false)
+    let md = to_markdown(doc)
+    assert md.contains("# Demo & <Title>")
+    assert md.contains("## Page 1")
+    let html = to_html(doc)
+    assert html.contains("&lt;one&gt; &amp; two")
+    strip_metadata(mut doc)
+    assert doc.metadata.author.is_empty()
+    assert doc.metadata.title.is_empty()
+}

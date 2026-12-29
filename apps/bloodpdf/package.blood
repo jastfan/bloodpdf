@@ -1,0 +1,12 @@
+Package {
+    name: "bloodpdf"
+    version: "0.1.0"
+    entry: "bloodpdf.main"
+    deps: [
+        Dep { name: "pdf", caps: [] }
+        Dep { name: "store", caps: [.Fs] }
+        Dep { name: "server", caps: [.Fs, .Net, .Stdio] }
+    ]
+    caps: [.Fs, .Net, .Env, .Stdio, .Random]
+    test_caps: [.Fs]
+}

@@ -1,0 +1,217 @@
+namespace server
+
+priv fn extract_json_id(line: str) -> str {
+    let pat = "\"id\":"
+    let p = line.find(pat) catch { std.NotFound => return "null" }
+    let i = p + pat.len()
+    while (i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8)) { i += 1u64 }
+    let start = i
+    if (i < line.len() && line.byte(i) == 34u8) {
+        i += 1u64
+        while (i < line.len() && line.byte(i) != 34u8) { i += 1u64 }
+        if (i < line.len()) { i += 1u64 }
+        return line[start..i].clone()
+    }
+    while (i < line.len() && line.byte(i) >= 48u8 && line.byte(i) <= 57u8) { i += 1u64 }
+    if (i > start) { line[start..i].clone() } else { "null" }
+}
+
+priv fn mcp_text(id_raw: str, payload: str, is_err: bool) -> str {
+    let q = pdf.json_quote(payload)
+    let err_flag = if (is_err) { "true" } else { "false" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"isError\":$err_flag,\"content\":[{\"type\":\"text\",\"text\":$q}]}}"
+}
+
+priv fn mcp_tools_json(id_raw: str) -> str {
+    let tools = "[{\"name\":\"inspect_pdf\",\"description\":\"Inspect PDF version, pages, size, fonts, images, annotations, encryption, metadata, and word count\"},{\"name\":\"extract_text\",\"description\":\"Extract text from all or selected pages\"},{\"name\":\"search_pdf\",\"description\":\"Case-insensitive search returning page numbers, occurrence counts, and snippets\"},{\"name\":\"export_markdown\",\"description\":\"Export PDF content and annotations to Markdown\"},{\"name\":\"export_html\",\"description\":\"Export PDF content to self-contained HTML\"},{\"name\":\"hash_pdf\",\"description\":\"Compute SHA-256 hex digest of a PDF file\"},{\"name\":\"list_pages\",\"description\":\"List page dimensions, rotation, and character counts\"},{\"name\":\"create_pdf\",\"description\":\"Create a new PDF from text or Markdown (respects --write-root and --read-only)\"},{\"name\":\"merge_pdfs\",\"description\":\"Merge two PDFs sequentially (path_a, path_b, output)\"},{\"name\":\"split_pdf\",\"description\":\"Split a page range from a PDF into a new file (input, pages, output)\"},{\"name\":\"extract_pages\",\"description\":\"Extract selected 1-based pages (supports reordering) to a new PDF\"},{\"name\":\"delete_pages\",\"description\":\"Delete specified 1-based pages from a PDF\"},{\"name\":\"rotate_pages\",\"description\":\"Rotate selected pages by degrees (90, 180, 270)\"},{\"name\":\"reorder_pages\",\"description\":\"Reorder pages by comma-separated 1-based order\"},{\"name\":\"set_metadata\",\"description\":\"Update PDF title, author, subject, and keywords\"},{\"name\":\"strip_metadata\",\"description\":\"Clear identifying metadata fields from a PDF\"},{\"name\":\"watermark_pdf\",\"description\":\"Overlay a diagonal text watermark across every page\"},{\"name\":\"annotate_pdf\",\"description\":\"Add a sticky-note text annotation to a page\"},{\"name\":\"redact_text\",\"description\":\"Replace matching literal text inside decoded content streams\"},{\"name\":\"compress_pdf\",\"description\":\"Re-save PDF streams using FlateDecode zlib compression\"}]"
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"tools\":$tools}}"
+}
+
+/// Pure sandboxed single-line stdio MCP handler (20 tools, zero stdout banners).
+pub fn handle_mcp_line(line: str, policy: store.SandboxPolicy, hash_key: std.crypto.SipKey) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = line.trim()
+    if (trimmed.is_empty()) { return .None }
+    let id_raw = extract_json_id(trimmed)
+    let method = pdf.json_field_str(trimmed, "method") ?? ""
+
+    if (method == "notifications/initialized") { return .None }
+    if (method == "initialize") {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodpdf\",\"version\":\"0.1.0\"}}}")
+    }
+    if (method == "ping") { return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}") }
+    if (method == "tools/list") { return .Some(mcp_tools_json(id_raw)) }
+    if (method != "tools/call") {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
+    }
+
+    let tool = pdf.json_field_str(trimmed, "name") ?? ""
+    let inp = pdf.json_field_str(trimmed, "input") ?? (pdf.json_field_str(trimmed, "path") ?? "")
+    let outp = pdf.json_field_str(trimmed, "output") ?? ""
+
+    if (tool == "hash_pdf") {
+        match store.hash_file(inp, policy) {
+            .Ok(h) => return .Some(mcp_text(id_raw, "{\"path\":${pdf.json_quote(inp)},\"sha256\":${pdf.json_quote(h)}}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "create_pdf") {
+        let text = pdf.json_field_str(trimmed, "text") ?? ""
+        let is_md = pdf.json_field_bool(trimmed, "markdown") ?? false
+        let opts = pdf.CreateOptions {
+            page_size: pdf.json_field_str(trimmed, "page_size") ?? "letter",
+            title: pdf.json_field_str(trimmed, "title") ?? "",
+            author: pdf.json_field_str(trimmed, "author") ?? "",
+            watermark: pdf.json_field_str(trimmed, "watermark") ?? "",
+            compress: pdf.json_field_bool(trimmed, "compress") ?? true,
+        }
+        let doc = pdf.create_document_from_text(text, opts, is_md)
+        let bytes = pdf.write_pdf(doc, opts.compress)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"pages\":${doc.pages.len()}}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "merge_pdfs") {
+        let pa = pdf.json_field_str(trimmed, "path_a") ?? ""
+        let pb = pdf.json_field_str(trimmed, "path_b") ?? ""
+        let da = match store.load_pdf(pa, policy, hash_key) { .Ok(d) => d, .Err(e) => return .Some(mcp_text(id_raw, e, true)) }
+        let db = match store.load_pdf(pb, policy, hash_key) { .Ok(d) => d, .Err(e) => return .Some(mcp_text(id_raw, e, true)) }
+        let merged = pdf.merge_documents([da, db])
+        let bytes = pdf.write_pdf(merged, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"pages\":${merged.pages.len()}}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+
+    let doc = match store.load_pdf(inp, policy, hash_key) {
+        .Ok(d) => d
+        .Err(e) => return .Some(mcp_text(id_raw, e, true))
+    }
+
+    if (tool == "inspect_pdf") {
+        return .Some(mcp_text(id_raw, std.json.encode(pdf.inspect_document(doc)), false))
+    }
+    if (tool == "list_pages") {
+        return .Some(mcp_text(id_raw, std.json.encode(pdf.inspect_document(doc).page_sizes), false))
+    }
+    if (tool == "extract_text") {
+        return .Some(mcp_text(id_raw, pdf.extract_all_text(doc, true), false))
+    }
+    if (tool == "search_pdf") {
+        let q = pdf.json_field_str(trimmed, "query") ?? ""
+        return .Some(mcp_text(id_raw, std.json.encode(pdf.search_document(doc, q)), false))
+    }
+    if (tool == "export_markdown") {
+        let md = pdf.to_markdown(doc)
+        if (!outp.is_empty()) {
+            match store.save_text(outp, md, policy) {
+                .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}", false))
+                .Err(e) => return .Some(mcp_text(id_raw, e, true))
+            }
+        }
+        return .Some(mcp_text(id_raw, md, false))
+    }
+    if (tool == "export_html") {
+        let html = pdf.to_html(doc)
+        if (!outp.is_empty()) {
+            match store.save_text(outp, html, policy) {
+                .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}", false))
+                .Err(e) => return .Some(mcp_text(id_raw, e, true))
+            }
+        }
+        return .Some(mcp_text(id_raw, html, false))
+    }
+    if (tool == "split_pdf" || tool == "extract_pages" || tool == "reorder_pages") {
+        let spec = pdf.json_field_str(trimmed, "pages") ?? "1"
+        let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => return .Some(mcp_text(id_raw, e, true)) }
+        let ndoc = match pdf.select_pages(doc, nums) { .Ok(d) => d, .Err(e) => return .Some(mcp_text(id_raw, e, true)) }
+        let bytes = pdf.write_pdf(ndoc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"pages\":${ndoc.pages.len()}}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "delete_pages") {
+        let spec = pdf.json_field_str(trimmed, "pages") ?? ""
+        let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => return .Some(mcp_text(id_raw, e, true)) }
+        let ndoc = match pdf.delete_pages(doc, nums) { .Ok(d) => d, .Err(e) => return .Some(mcp_text(id_raw, e, true)) }
+        let bytes = pdf.write_pdf(ndoc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"pages\":${ndoc.pages.len()}}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "rotate_pages") {
+        let spec = pdf.json_field_str(trimmed, "pages") ?? "1"
+        let deg = (pdf.json_field_u64(trimmed, "degrees") ?? 90u64).to_i64()
+        let nums = match pdf.parse_page_spec(spec, doc.pages.len()) { .Ok(v) => v, .Err(e) => return .Some(mcp_text(id_raw, e, true)) }
+        pdf.rotate_pages(mut doc, nums, deg)
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "set_metadata") {
+        match pdf.json_field_str(trimmed, "title") { .Some(v) => { doc.metadata.title = v }, .None => () }
+        match pdf.json_field_str(trimmed, "author") { .Some(v) => { doc.metadata.author = v }, .None => () }
+        match pdf.json_field_str(trimmed, "subject") { .Some(v) => { doc.metadata.subject = v }, .None => () }
+        match pdf.json_field_str(trimmed, "keywords") { .Some(v) => { doc.metadata.keywords = v }, .None => () }
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "strip_metadata") {
+        pdf.strip_metadata(mut doc)
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "watermark_pdf") {
+        let w = pdf.json_field_str(trimmed, "text") ?? "CONFIDENTIAL"
+        pdf.apply_watermark(mut doc, w)
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "annotate_pdf") {
+        let pn = pdf.json_field_u64(trimmed, "page") ?? 1u64
+        let msg = pdf.json_field_str(trimmed, "note") ?? ""
+        let auth = pdf.json_field_str(trimmed, "author") ?? "BloodPDF"
+        doc.annotations.push(pdf.Annotation { page: pn, author: auth, contents: msg })
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "redact_text") {
+        let secret = pdf.json_field_str(trimmed, "secret") ?? ""
+        let mask = pdf.json_field_str(trimmed, "replacement") ?? "[REDACTED]"
+        let rr = pdf.redact_text_in_doc(mut doc, secret, mask)
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"bytes\":$n,\"replacements\":${rr.replacements},\"pages_modified\":${rr.pages_modified}}", false))
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    if (tool == "compress_pdf") {
+        let in_b = doc.raw_bytes
+        let bytes = pdf.write_pdf(doc, true)
+        match store.save_pdf_bytes(outp, bytes, policy) {
+            .Ok(n) => {
+                let saved = in_b.to_i64() - n.to_i64()
+                return .Some(mcp_text(id_raw, "{\"output\":${pdf.json_quote(outp)},\"input_bytes\":$in_b,\"output_bytes\":$n,\"saved_bytes\":$saved}", false))
+            }
+            .Err(e) => return .Some(mcp_text(id_raw, e, true))
+        }
+    }
+    .Some(mcp_text(id_raw, "unknown tool '$tool'", true))
+}

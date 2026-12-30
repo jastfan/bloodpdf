@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/jastfan/bloodpdf.svg)](https://bloodpkg.org/pkg/jastfan/bloodpdf/)
+
 <p align="center">
   <img src="assets/logo.svg" alt="BloodPDF" width="600" />
 </p>
